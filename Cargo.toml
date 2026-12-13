@@ -1,0 +1,24 @@
+[package]
+name = "injekt-admin"
+version = "0.2.0"
+edition = "2024"
+autobins = false
+default-run = "injekt-admin"
+description = "Desktop database administration for Injekt2"
+license = "MIT"
+repository = "https://github.com/ParallelCodigo/injekt-admin"
+readme = "README.md"
+
+[dependencies]
+injekt2 = "=0.8.0"
+eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "glow"] }
+rfd = "0.15"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+csv = "1"
+regex = "1"
+tempfile = "3"
+
+[[bin]]
+name = "injekt-admin"
+path = "src/main.rs"
