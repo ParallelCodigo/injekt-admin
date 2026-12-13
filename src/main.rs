@@ -354,21 +354,55 @@ impl Admin {
         self.confirm_checkpoint = false;
         self.menu = 0;
     }
-    fn open(&mut self, create: bool) {
-        self.open_mode(create, false);
+    fn open(&mut self, create: bool, cx: &mut Context<Self>) {
+        self.open_mode(create, false, cx);
     }
-    fn open_mode(&mut self, create: bool, read_only: bool) {
+    fn open_mode(&mut self, create: bool, read_only: bool, cx: &mut Context<Self>) {
         if self.busy {
-            self.status("Wait for the current operation to finish.", false);
+            self.status("An operation is already running.", false);
             return;
         }
-        let dialog = rfd::FileDialog::new().add_filter("Injekt database", &["dat"]);
-        let p = if create {
-            dialog.set_file_name("database.dat").save_file()
+        self.busy = true;
+        // Use GPUI's asynchronous platform prompts instead of running a modal
+        // rfd event loop inside a GPUI entity update.
+        if create {
+            let directory = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let receiver = cx.prompt_for_new_path(&directory, Some("database.dat"));
+            cx.spawn(async move |this, cx| {
+                let result = receiver.await.map_err(|e| e.to_string()).and_then(|r| r.map_err(|e| e.to_string()));
+                let _ = this.update(cx, |a, cx| {
+                    a.busy = false;
+                    match result {
+                        Ok(path) => a.open_selected(path, true, read_only),
+                        Err(e) => a.status(e, false),
+                    }
+                    cx.notify();
+                });
+            }).detach();
         } else {
-            dialog.pick_file()
-        };
+            let receiver = cx.prompt_for_paths(PathPromptOptions {
+                files: true, directories: false, multiple: false,
+                prompt: Some("Open Injekt database".into()),
+            });
+            cx.spawn(async move |this, cx| {
+                let result = receiver.await.map_err(|e| e.to_string()).and_then(|r| r.map_err(|e| e.to_string()));
+                let _ = this.update(cx, |a, cx| {
+                    a.busy = false;
+                    match result {
+                        Ok(paths) => a.open_selected(paths.and_then(|mut paths| paths.pop()), false, read_only),
+                        Err(e) => a.status(e, false),
+                    }
+                    cx.notify();
+                });
+            }).detach();
+        }
+    }
+    fn open_selected(&mut self, p: Option<PathBuf>, create: bool, read_only: bool) {
         if let Some(path) = p {
+            if create && path.exists() {
+                self.status("Destination already exists; use Open instead.", false);
+                return;
+            }
             if let Some(i) = self.databases.iter().position(|d| d.path == path) {
                 if read_only && !self.busy {
                     let mut settings = self.databases[i].settings.clone();
@@ -1654,8 +1688,8 @@ impl Render for Admin {
                     "New database...",
                     false,
                     cx,
-                    |a, _, _| {
-                        a.open(true);
+                    |a, _, c| {
+                        a.open(true, c);
                         a.menu = 0;
                     },
                 ))
@@ -1664,8 +1698,8 @@ impl Render for Admin {
                     "Open database...",
                     false,
                     cx,
-                    |a, _, _| {
-                        a.open(false);
+                    |a, _, c| {
+                        a.open(false, c);
                         a.menu = 0;
                     },
                 ))
@@ -1719,8 +1753,8 @@ impl Render for Admin {
             .p_2()
             .border_b_1()
             .border_color(rgb(BORDER))
-            .child(btn("create", "+ Create", false, cx, |a, _, _| a.open(true)))
-            .child(btn("open", "Open…", false, cx, |a, _, _| a.open(false)))
+            .child(btn("create", "+ Create", false, cx, |a, _, c| a.open(true, c)))
+            .child(btn("open", "Open…", false, cx, |a, _, c| a.open(false, c)))
             .child(btn("refresh", "Refresh", false, cx, |a, _, _| a.refresh()))
             .child(btn("close", "Close", false, cx, |a, _, _| a.close()))
             .child(btn(
@@ -1739,7 +1773,7 @@ impl Render for Admin {
             "Open read-only...",
             false,
             cx,
-            |a, _, _| a.open_mode(false, true),
+            |a, _, c| a.open_mode(false, true, c),
         ));
         let mut sidebar = div()
             .id("sidebar")
@@ -1757,8 +1791,8 @@ impl Render for Admin {
             .child(muted("OBJECT EXPLORER"))
             .child(
                 row()
-                    .child(btn("side-new", "+ New", false, cx, |a, _, _| a.open(true)))
-                    .child(btn("side-open", "Open", false, cx, |a, _, _| a.open(false))),
+                    .child(btn("side-new", "+ New", false, cx, |a, _, c| a.open(true, c)))
+                    .child(btn("side-open", "Open", false, cx, |a, _, c| a.open(false, c))),
             )
             .child(muted("LOCAL DATABASES"));
         for (i, d) in self.databases.iter().enumerate() {
@@ -1846,14 +1880,14 @@ impl Render for Admin {
                     "Open an existing .dat file",
                     false,
                     cx,
-                    |a, _, _| a.open(false),
+                    |a, _, c| a.open(false, c),
                 ))
                 .child(btn(
                     "welcome-create",
                     "Create a new database",
                     false,
                     cx,
-                    |a, _, _| a.open(true),
+                    |a, _, c| a.open(true, c),
                 ))
         };
         div()
@@ -1917,6 +1951,21 @@ impl Render for Admin {
     }
 }
 fn main() {
+    // Preserve panic diagnostics locally, including for a Windows GUI build
+    // without a console. Do not transmit logs or database contents.
+    let previous_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        use std::io::Write;
+        if let Some(base) = std::env::var_os("LOCALAPPDATA") {
+            let dir = PathBuf::from(base).join("InjektAdmin");
+            if std::fs::create_dir_all(&dir).is_ok() {
+                if let Ok(mut log) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("crash.log")) {
+                    let _ = writeln!(log, "{:?}: {}\n{}", SystemTime::now(), info, std::backtrace::Backtrace::force_capture());
+                }
+            }
+        }
+        previous_hook(info);
+    }));
     Application::new().run(|cx: &mut App| {
         gpui_component::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
