@@ -1,0 +1,152 @@
+use crate::{
+    Database, db,
+    engine::{self, Settings},
+};
+use std::{fs, io::Write};
+
+#[test]
+fn native_settings_and_read_only_handle() {
+    let t = tempfile::tempdir().unwrap();
+    let p = t.path().join("db.dat");
+    let mut rw = Database::load(p.clone(), true, Settings::default()).unwrap();
+    db::insert(rw.instance.as_mut().unwrap(), "k", "v").unwrap();
+    let before = fs::read(&p).unwrap();
+    let settings = Settings {
+        read_only: true,
+        ..Default::default()
+    };
+    let mut ro = Database::load(p.clone(), false, settings.clone()).unwrap();
+    assert!(ro.instance.is_none());
+    assert_eq!(ro.pairs(), &[("k".into(), "v".into())]);
+    assert!(engine::batch(&p, &settings, r#"[{"op":"clear"}]"#).is_err());
+    assert!(engine::binary_put(&p, &settings, "k", "ff").is_err());
+    assert!(engine::recover(&p, &settings).is_err());
+    assert!(engine::checkpoint(&p, &settings).is_err());
+    assert_eq!(fs::read(&p).unwrap(), before);
+    let missing = t.path().join("missing.dat");
+    assert!(Database::load(missing.clone(), false, settings.clone()).is_err());
+    assert!(!missing.exists());
+    let mut invalid = settings.clone();
+    invalid.max_file_bytes = 1;
+    assert!(ro.apply_settings(invalid).is_err());
+    assert!(ro.instance.is_none());
+    ro.apply_settings(Settings::default()).unwrap();
+    assert!(ro.instance.is_some());
+    rw.apply_settings(settings).unwrap();
+    assert!(rw.instance.is_none());
+    db::insert(ro.instance.as_mut().unwrap(), "outside", "edit").unwrap();
+    rw.refresh().unwrap();
+    assert_eq!(rw.pairs().len(), 2);
+}
+#[test]
+fn engine_native_backup_restore_duplicates_and_no_overwrite() {
+    let t = tempfile::tempdir().unwrap();
+    let p = t.path().join("db.dat");
+    let q = t.path().join("backup.dat");
+    let r = t.path().join("restore.dat");
+    let mut d = db::open(&p, true).unwrap();
+    d.transaction(|rows| {
+        rows.extend([
+            ("dup".into(), "a".into()),
+            ("dup".into(), "b".into()),
+            ("".into(), "".into()),
+        ]);
+        Ok(())
+    })
+    .unwrap();
+    let s = Settings {
+        read_only: true,
+        ..Default::default()
+    };
+    engine::backup(&p, &q, &s).unwrap();
+    assert!(engine::backup(&p, &q, &s).is_err());
+    engine::restore(&q, &r, &s).unwrap();
+    assert!(engine::restore(&q, &r, &s).is_err());
+    assert_eq!(engine::read_pairs(&r, &s).unwrap(), d.get_file_content());
+}
+#[test]
+fn native_integrity_reports_and_repairs_only_torn_tail() {
+    let t = tempfile::tempdir().unwrap();
+    let p = t.path().join("db.dat");
+    let s = Settings::default();
+    let d = injekt2::database::Database::open(&p).unwrap();
+    d.put("k", "v").unwrap();
+    let clean = fs::read(&p).unwrap();
+    let mut f = fs::OpenOptions::new().append(true).open(&p).unwrap();
+    f.write_all(&[0xfe, 0xff]).unwrap();
+    f.sync_all().unwrap();
+    drop(f);
+    let report = engine::inspect(&p, &s).unwrap();
+    assert!(report.contains("RecoverableTail"));
+    assert!(report.contains("Recoverable tail: 2 bytes"));
+    engine::recover(&p, &s).unwrap();
+    assert_eq!(fs::read(&p).unwrap(), clean);
+    let mut bad = clean;
+    let n = bad.len() - 1;
+    bad[n] ^= 1;
+    fs::write(&p, &bad).unwrap();
+    assert!(engine::inspect(&p, &s).is_err());
+    assert!(engine::recover(&p, &s).is_err());
+    assert_eq!(fs::read(&p).unwrap(), bad);
+}
+#[test]
+fn streaming_query_binary_and_batch_workflows() {
+    let t = tempfile::tempdir().unwrap();
+    let p = t.path().join("db.dat");
+    let s = Settings::default();
+    injekt2::database::Database::open(&p).unwrap();
+    engine::batch(&p,&s,r#"[{"op":"put","key":"prefix:a","value":"private-secret"},{"op":"insert","key":"prefix:b","value":"v"},{"op":"put","key":"z","value":"x"}]"#).unwrap();
+    let q = engine::query(&p, &s, 0, "prefix:", "").unwrap();
+    assert!(q.contains("2 matching entries"));
+    assert!(!q.contains("private-secret"));
+    assert!(
+        engine::query(&p, &s, 1, "prefix:a", "z")
+            .unwrap()
+            .contains("2 matching entries")
+    );
+    assert!(engine::query(&p, &s, 1, "z", "a").is_err());
+    assert!(
+        engine::query(&p, &s, 2, "z", "")
+            .unwrap()
+            .contains("1 matching entries")
+    );
+    engine::binary_put(&p, &s, "bin", "00 FF 80").unwrap();
+    assert!(
+        engine::binary_info(&p, &s, "bin")
+            .unwrap()
+            .contains("3 decoded bytes")
+    );
+    let out = t.path().join("out.bin");
+    engine::binary_export(&p, &s, "bin", &out).unwrap();
+    assert_eq!(fs::read(&out).unwrap(), [0, 255, 128]);
+    assert!(engine::binary_export(&p, &s, "bin", &out).is_err());
+    assert!(engine::parse_hex("f").is_err());
+    assert!(engine::parse_hex("xx").is_err());
+    let mut limited = s.clone();
+    limited.max_value_bytes = 32;
+    let before = fs::read(&p).unwrap();
+    let err = engine::batch(
+        &p,
+        &limited,
+        &format!(
+            r#"[{{"op":"clear"}},{{"op":"put","key":"bad","value":"{}"}}]"#,
+            "x".repeat(33)
+        ),
+    );
+    assert!(err.is_err());
+    assert_eq!(fs::read(&p).unwrap(), before);
+}
+#[test]
+fn settings_json_roundtrip() {
+    let s = Settings {
+        read_only: true,
+        lock_timeout_ms: 42,
+        max_batch_edits: 4,
+        ..Default::default()
+    };
+    let round = Settings::parse(&s.json()).unwrap();
+    assert!(round.read_only);
+    assert_eq!(round.lock_timeout_ms, 42);
+    assert_eq!(round.options(false).limits.max_batch_edits, 4);
+    assert!(Settings::parse(r#"{"read_onli":true}"#).is_err());
+}

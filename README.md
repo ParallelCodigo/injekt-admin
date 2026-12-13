@@ -1,15 +1,15 @@
 # Injekt Admin
 
-Native desktop administration for the Injekt2 0.8.0 embedded key-value engine. The interface is inspired by pgAdmin but does not pretend that Injekt is a relational database.
+Native GPUI desktop administration for the Injekt2 1.0.0 embedded key-value engine. The interface is inspired by pgAdmin but does not pretend that Injekt is a relational database.
 
 ## Installation
 
 ```sh
-cargo install injekt-admin --version 0.2.0 --locked
+cargo install injekt-admin --version 0.3.0 --locked
 injekt-admin
 ```
 
-Or clone the repository and run `cargo run --locked`. This release was developed for and tested on Windows. Other platforms have not been verified.
+Or clone the repository and run `cargo run --locked`. This release was developed and verified locally.
 
 ## Workspaces and databases
 
@@ -21,7 +21,7 @@ Open or create local .dat databases. The File menu saves and reopens explicit JS
 - Restore into a new DAT database; import into a replacement transaction draft for review before committing.
 - Compare two independently read committed snapshots; counts plus the first 500 changed keys.
 - Stage commands against an exact snapshot and commit atomically. Conflicts are rejected; undo and redo are available for transaction-editor commits, up to 20 revisions. A revision retains full snapshots in memory for conflict checking.
-- Cold-open engine integrity verification and storage payload/residual estimate; checkpoint and compare file sizes.
+- Native integrity inspection reports format, exact snapshot/journal/valid/torn-tail bytes, record count, distinct keys and payload; confirmed recoverable-tail repair and checkpoint.
 - Isolated temporary-database benchmark: batch write throughput, cold open, update and checkpoint latency. No RSS measurement. Expensive exports, restores, comparisons, integrity checks, checkpoints and benchmarks in Administration run on worker threads; ordinary edits, imports, refresh and transaction commits still run synchronously.
 
 ### Command language
@@ -42,9 +42,40 @@ GET reports size instead of exposing values. Stage commands, review changed keys
 
 Build named Blob views using ordered source databases or contiguous row ranges. Drag sources into the drop zone or use buttons. Collection Groups construct real BlobCollection objects. The dependency explorer lists referenced paths/ranges; copy equivalent Rust source for a single collection. Definitions persist via workspace save/load, but source rows are borrowed on demand from cached databases. Positional ranges may change membership on refresh. No values are copied into workspace files.
 
+## Injekt2 1.0 engine tools
+
+Open read-only from the toolbar, or toggle session access in Administration >
+Engine 1.0. Read-only databases use the new read-only engine API for their cached
+display, and all GUI mutation paths reject writes while read-only. Explicit
+workspace files retain access mode and engine settings; old workspaces still load.
+
+- Edit and validate per-database JSON settings for lock timeout, automatic
+  checkpoints, and every engine resource limit. Load the current database's
+  settings before editing.
+- Run case-sensitive prefix, half-open lexical range, exact and all-entry
+  streaming queries, returning a count and up to 100 keys with value sizes.
+- Store explicit hexadecimal binary values after confirmation, inspect decoded
+  size without revealing contents, and export decoded bytes to a new file.
+- Commit JSON batches (insert, put, remove, clear) atomically after confirmation.
+  The original exact-snapshot transaction editor and undo/redo remain available.
+- Use native 1.0 backup/restore for DAT files, including ordered duplicate keys.
+  Existing CSV, TXT, JSON and legacy DAT exchange tools remain available.
+- Maintenance and Administration > Integrity / storage provide full integrity
+  reports, confirmed tail repair, and native checkpoints.
+
+The original cached data editor, compare and transaction revision tools retain
+the Instance API and its exact conflict checks. Native settings and timeouts
+apply to the new engine operations, not all legacy operations. Read-only mode
+applies to GUI writes, not other applications; coordinated access still requires
+the lock sidecar. The normal cached grid still loads live values in memory.
+Streaming queries avoid a separate full-value buffer. Binary is encoded text
+with roughly twice the raw size, not native typed binary storage. Engine
+resource limits are logical sizes, not a hard RAM cap. Native batch operations
+do not enter the legacy transaction undo history.
+
 ## Reliability and limitations
 
-Backups are consistent logical snapshots rather than byte-identical journals. Integrity check uses the public library API; exact journal offsets, frame checksums and recoverable incomplete-tail details are not exposed. Storage residual is an estimate. Use only local filesystems and cooperating Injekt2 processes. Keep backups before upgrading older files. No encryption, remote servers, SQL, persistent audit trail or cross-database transactions. This is an early release; automated tests exercise core database operations, borrowed views and transfer/conflict behavior. GUI flows and large workloads require further testing.
+Backups are consistent logical snapshots rather than byte-identical journals. Integrity checks use the 1.0 engine API. Complete corruption is reported, not silently repaired. The report does not expose each individual frame checksum. Use only local filesystems and cooperating Injekt2 processes. Keep backups before upgrading older files. No encryption, remote servers, SQL, persistent audit trail or cross-database transactions. This is an early release; automated tests exercise core database operations, borrowed views and transfer/conflict behavior. GUI flows and large workloads require further testing.
 
 ## License
 

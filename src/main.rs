@@ -1,50 +1,47 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod collections;
 mod db;
+mod engine;
 mod tools;
-use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Stroke, Vec2};
+mod v1_ui;
+use collections::{Collections, Definition, Source};
+use db::Pair;
+use gpui::{prelude::*, *};
+use gpui_component::{
+    Root, Theme, ThemeMode,
+    input::{Input, InputState},
+};
 use injekt2::shard::Instance;
-use std::{path::PathBuf, time::SystemTime};
-const BLUE: Color32 = Color32::from_rgb(65, 145, 220);
-const MUTED: Color32 = Color32::from_rgb(160, 178, 198);
-const PANEL: Color32 = Color32::from_rgb(30, 40, 54);
-const BG: Color32 = Color32::from_rgb(23, 31, 43);
-const GREEN: Color32 = Color32::from_rgb(91, 188, 151);
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Tab {
-    Overview,
-    Data,
-    Properties,
-    Visualization,
-    Activity,
-    Maintenance,
-    Collections,
-    Tools,
-}
-impl Tab {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Overview => "Dashboard",
-            Self::Data => "Data",
-            Self::Properties => "Properties",
-            Self::Visualization => "Visualization",
-            Self::Activity => "Activity",
-            Self::Maintenance => "Maintenance",
-            Self::Collections => "Data Collections",
-            Self::Tools => "Administration",
-        }
-    }
-    const ALL: [Self; 8] = [
-        Self::Overview,
-        Self::Data,
-        Self::Properties,
-        Self::Visualization,
-        Self::Activity,
-        Self::Maintenance,
-        Self::Collections,
-        Self::Tools,
-    ];
-}
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::{Path, PathBuf},
+    time::{Duration, Instant, SystemTime},
+};
+const BG: u32 = 0x171f2b;
+const PANEL: u32 = 0x1e2836;
+const BORDER: u32 = 0x405164;
+const BLUE: u32 = 0x4191dc;
+const MUTED: u32 = 0xa0b2c6;
+const FG: u32 = 0xe2e8f0;
+const TABS: [&str; 8] = [
+    "Dashboard",
+    "Data",
+    "Properties",
+    "Visualization",
+    "Activity",
+    "Maintenance",
+    "Data Collections",
+    "Administration",
+];
+const MODES: [&str; 6] = [
+    "Backup / transfer",
+    "Compare",
+    "Transactions / console",
+    "Integrity / storage",
+    "Profiler / benchmark",
+    "Engine 1.0",
+];
+const SEARCH: [&str; 5] = ["Contains", "Exact", "Prefix", "Suffix", "Regex"];
 struct Event {
     time: String,
     action: String,
@@ -53,10 +50,52 @@ struct Event {
 }
 struct Database {
     path: PathBuf,
-    instance: Instance,
+    instance: Option<Instance>,
+    readonly_rows: Vec<Pair>,
     events: Vec<Event>,
+    settings: engine::Settings,
 }
 impl Database {
+    fn load(path: PathBuf, create: bool, settings: engine::Settings) -> Result<Self, String> {
+        let (instance, readonly_rows) = if settings.read_only {
+            if create {
+                return Err("Cannot create a read-only database".into());
+            }
+            (None, engine::read_pairs(&path, &settings)?)
+        } else {
+            (Some(db::open(&path, create)?), vec![])
+        };
+        Ok(Self {
+            path,
+            instance,
+            readonly_rows,
+            events: vec![],
+            settings,
+        })
+    }
+    fn refresh(&mut self) -> Result<(), String> {
+        if let Some(instance) = &mut self.instance {
+            db::refresh(instance)
+        } else {
+            self.readonly_rows = engine::read_pairs(&self.path, &self.settings)?;
+            Ok(())
+        }
+    }
+    fn apply_settings(&mut self, next: engine::Settings) -> Result<(), String> {
+        if next.read_only {
+            let rows = engine::read_pairs(&self.path, &next)?;
+            self.instance = None;
+            self.readonly_rows = rows;
+        } else {
+            next.open(&self.path, true)?;
+            if self.instance.is_none() {
+                self.instance = Some(db::open(&self.path, false)?);
+                self.readonly_rows.clear();
+            }
+        }
+        self.settings = next;
+        Ok(())
+    }
     fn name(&self) -> String {
         self.path
             .file_name()
@@ -64,25 +103,23 @@ impl Database {
             .to_string_lossy()
             .into_owned()
     }
+    fn pairs(&self) -> &[Pair] {
+        self.instance
+            .as_ref()
+            .map(Instance::get_file_content)
+            .unwrap_or(&self.readonly_rows)
+    }
     fn size(&self) -> u64 {
         std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0)
     }
-    fn pairs(&self) -> &[db::Pair] {
-        self.instance.get_file_content()
-    }
     fn event(&mut self, action: &str, detail: &str, ok: bool) {
-        let time = SystemTime::now()
+        let t = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs()
             % 86400;
         self.events.push(Event {
-            time: format!(
-                "{:02}:{:02}:{:02} UTC",
-                time / 3600,
-                time / 60 % 60,
-                time % 60
-            ),
+            time: format!("{:02}:{:02}:{:02} UTC", t / 3600, t / 60 % 60, t % 60),
             action: action.into(),
             detail: detail.into(),
             ok,
@@ -92,171 +129,320 @@ impl Database {
         }
     }
 }
-#[derive(Clone)]
-enum Editor {
-    Insert,
-    Edit(db::Pair),
-    Delete(db::Pair),
-}
-struct App {
-    databases: Vec<Database>,
-    active: Option<usize>,
-    tab: Tab,
-    filter: String,
-    key: String,
-    value: String,
-    editor: Option<Editor>,
-    status: String,
-    status_ok: bool,
-    confirm_checkpoint: bool,
-    graph_limit: usize,
-    show_values: bool,
-    collections: collections::Collections,
-    tools: tools::Tools,
-    search_mode: usize,
-    monitor: bool,
-    last_poll: std::time::Instant,
-    stamps: std::collections::HashMap<PathBuf, (u64, SystemTime)>,
-}
-impl Default for App {
-    fn default() -> Self {
-        Self {
-            databases: vec![],
-            active: None,
-            tab: Tab::Overview,
-            filter: String::new(),
-            key: String::new(),
-            value: String::new(),
-            editor: None,
-            status: "Ready. Open an Injekt database to begin.".into(),
-            status_ok: true,
-            confirm_checkpoint: false,
-            graph_limit: 16,
-            show_values: false,
-            collections: collections::Collections::default(),
-            tools: tools::Tools::default(),
-            search_mode: 0,
-            monitor: false,
-            last_poll: std::time::Instant::now(),
-            stamps: Default::default(),
-        }
-    }
-}
 fn bytes(n: u64) -> String {
-    if n >= 1_048_576 {
-        format!("{:.1} MiB", n as f64 / 1_048_576.)
+    if n >= 1048576 {
+        format!("{:.1} MiB", n as f64 / 1048576.)
     } else if n >= 1024 {
         format!("{:.1} KiB", n as f64 / 1024.)
     } else {
         format!("{n} B")
     }
 }
-fn short(s: &str, max: usize) -> String {
-    let mut t: String = s.chars().take(max).collect();
-    if s.chars().nth(max).is_some() {
-        t.push('…');
+fn short(s: &str, n: usize) -> String {
+    let mut out: String = s.chars().take(n).collect();
+    if s.chars().nth(n).is_some() {
+        out.push('…')
     }
-    t
+    out
 }
-impl App {
-    fn save_workspace(&mut self) {
-        if let Some(p) = rfd::FileDialog::new()
-            .add_filter("Workspace", &["json"])
-            .set_file_name("injekt-workspace.json")
-            .save_file()
-        {
-            let v = serde_json::json!({"version":1,"databases":self.databases.iter().map(|d|&d.path).collect::<Vec<_>>(),"collections":self.collections.save(),"graph_limit":self.graph_limit,"monitor":self.monitor,"tab":self.tab.name()});
-            let result = serde_json::to_vec_pretty(&v)
-                .map_err(|e| e.to_string())
-                .and_then(|b| {
-                    std::fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(p)
-                        .and_then(|mut f| std::io::Write::write_all(&mut f, &b))
-                        .map_err(|e| e.to_string())
-                });
-            match result {
-                Ok(()) => self.set_status("Workspace saved (paths and settings only).", true),
-                Err(e) => self.set_status(e, false),
+fn panel() -> Div {
+    div()
+        .bg(rgb(PANEL))
+        .border_1()
+        .border_color(rgb(BORDER))
+        .rounded_sm()
+        .p_3()
+        .flex()
+        .flex_col()
+        .gap_2()
+}
+fn heading(s: impl Into<SharedString>) -> Div {
+    div()
+        .text_lg()
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(s.into())
+}
+fn muted(s: impl Into<SharedString>) -> Div {
+    div().text_sm().text_color(rgb(MUTED)).child(s.into())
+}
+fn row() -> Div {
+    div().flex().items_center().gap_2().flex_wrap()
+}
+fn btn(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    active: bool,
+    cx: &mut Context<Admin>,
+    f: impl Fn(&mut Admin, &mut Window, &mut Context<Admin>) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .cursor_pointer()
+        .px_2()
+        .py_1()
+        .rounded_sm()
+        .border_1()
+        .border_color(rgb(BORDER))
+        .bg(rgb(if active { 0x254c73 } else { PANEL }))
+        .hover(|d| d.bg(rgb(0x33465a)))
+        .child(label.into())
+        .on_click(cx.listener(move |a, _, w, c| {
+            f(a, w, c);
+            c.notify();
+        }))
+}
+#[derive(Clone)]
+enum Edit {
+    Insert,
+    Update(Pair),
+    Delete(Pair),
+}
+#[derive(Clone)]
+struct Revision {
+    path: PathBuf,
+    before: Vec<Pair>,
+    after: Vec<Pair>,
+}
+#[derive(Clone)]
+struct DragSource(Source);
+impl Render for DragSource {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        panel().child(
+            self.0
+                .path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+        )
+    }
+}
+struct Admin {
+    databases: Vec<Database>,
+    active: Option<usize>,
+    tab: usize,
+    menu: usize,
+    search: usize,
+    show_values: bool,
+    show_collection_values: bool,
+    sidebar_width: f32,
+    resizing: bool,
+    filter: Entity<InputState>,
+    key: Entity<InputState>,
+    value: Entity<InputState>,
+    editor: Option<Edit>,
+    name: Entity<InputState>,
+    category: Entity<InputState>,
+    category_edit: Entity<InputState>,
+    measurements: Vec<(String, f64)>,
+    range: Entity<InputState>,
+    lookup: Entity<InputState>,
+    group_name: Entity<InputState>,
+    script: Entity<InputState>,
+    bench: Entity<InputState>,
+    settings_json: Entity<InputState>,
+    settings_target: Option<PathBuf>,
+    query_start: Entity<InputState>,
+    query_end: Entity<InputState>,
+    binary_key: Entity<InputState>,
+    binary_hex: Entity<InputState>,
+    batch_json: Entity<InputState>,
+    collections: Collections,
+    source: usize,
+    group: usize,
+    graph_limit: usize,
+    mode: usize,
+    other: usize,
+    status: String,
+    ok: bool,
+    output: String,
+    base: Option<(PathBuf, Vec<Pair>)>,
+    draft: Vec<Pair>,
+    undo: Vec<Revision>,
+    redo: Vec<Revision>,
+    monitor: bool,
+    stamps: HashMap<PathBuf, (u64, SystemTime)>,
+    busy: bool,
+    confirm_checkpoint: bool,
+}
+impl Admin {
+    fn new(w: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut mk = |hint: &str, multi: bool| {
+            let x = cx.new(|cx| {
+                InputState::new(w, cx)
+                    .placeholder(hint.to_string())
+                    .multi_line(multi)
+            });
+            cx.observe(&x, |_, _, cx| cx.notify()).detach();
+            x
+        };
+        Self {
+            databases: vec![],
+            active: None,
+            tab: 0,
+            menu: 0,
+            search: 0,
+            show_values: false,
+            show_collection_values: false,
+            sidebar_width: 225.,
+            resizing: false,
+            filter: mk("Search keys or values", false),
+            key: mk("Key", false),
+            value: mk("Value", true),
+            editor: None,
+            name: mk("Collection name", false),
+            category: mk("Category", false),
+            category_edit: mk("New category", false),
+            measurements: vec![],
+            range: mk("All rows, or e.g. 1-20", false),
+            lookup: mk("Find slice by first key", false),
+            group_name: mk("Collection group name", false),
+            script: mk("SET key<TAB>value", true),
+            bench: mk("Entries (100-10000)", false),
+            settings_json: mk("Load current settings before editing", true),
+            settings_target: None,
+            query_start: mk("Prefix / start / exact key", false),
+            query_end: mk("Range end (exclusive)", false),
+            binary_key: mk("Binary key", false),
+            binary_hex: mk("Hex bytes, e.g. 00 ff 80", true),
+            batch_json: mk("JSON array of edits", true),
+            collections: Default::default(),
+            source: 0,
+            group: 0,
+            graph_limit: 16,
+            mode: 0,
+            other: 0,
+            status: "Ready. Open an Injekt database to begin.".into(),
+            ok: true,
+            output: String::new(),
+            base: None,
+            draft: vec![],
+            undo: vec![],
+            redo: vec![],
+            monitor: false,
+            stamps: Default::default(),
+            busy: false,
+            confirm_checkpoint: false,
+        }
+    }
+    fn text(e: &Entity<InputState>, cx: &App) -> String {
+        e.read(cx).value().to_string()
+    }
+    fn set(e: &Entity<InputState>, s: String, w: &mut Window, cx: &mut Context<Self>) {
+        e.update(cx, |x, c| x.set_value(s, w, c));
+    }
+    fn status(&mut self, s: impl Into<String>, ok: bool) {
+        self.status = s.into();
+        self.ok = ok;
+    }
+    fn report(&mut self, action: &str, r: Result<String, String>) {
+        let (ok, msg) = match r {
+            Ok(s) => (true, s),
+            Err(s) => (false, s),
+        };
+        if let Some(i) = self.active {
+            self.databases[i].event(action, &msg, ok)
+        }
+        self.status(format!("{action}: {msg}"), ok);
+    }
+    fn select(&mut self, i: usize) {
+        self.settings_target = None;
+        self.active = Some(i);
+        self.editor = None;
+        self.confirm_checkpoint = false;
+        self.menu = 0;
+    }
+    fn open(&mut self, create: bool) {
+        self.open_mode(create, false);
+    }
+    fn open_mode(&mut self, create: bool, read_only: bool) {
+        if self.busy {
+            self.status("Wait for the current operation to finish.", false);
+            return;
+        }
+        let dialog = rfd::FileDialog::new().add_filter("Injekt database", &["dat"]);
+        let p = if create {
+            dialog.set_file_name("database.dat").save_file()
+        } else {
+            dialog.pick_file()
+        };
+        if let Some(path) = p {
+            if let Some(i) = self.databases.iter().position(|d| d.path == path) {
+                if read_only && !self.busy {
+                    let mut settings = self.databases[i].settings.clone();
+                    settings.read_only = true;
+                    if let Err(e) = self.databases[i].apply_settings(settings) {
+                        self.status(e, false);
+                        return;
+                    }
+                }
+                self.select(i);
+                return;
+            }
+            let settings = engine::Settings {
+                read_only,
+                ..Default::default()
+            };
+            match Database::load(path, create, settings) {
+                Ok(mut d) => {
+                    d.event(
+                        if create { "Create" } else { "Open" },
+                        "Database loaded",
+                        true,
+                    );
+                    self.databases.push(d);
+                    self.select(self.databases.len() - 1);
+                    self.tab = 0;
+                    self.status("Database loaded.", true);
+                }
+                Err(e) => self.status(e, false),
             }
         }
     }
-    fn load_workspace(&mut self) {
-        let Some(p) = rfd::FileDialog::new()
-            .add_filter("Workspace", &["json"])
-            .pick_file()
-        else {
+    fn close(&mut self) {
+        if self.busy {
             return;
-        };
-        let result = (|| -> Result<(), String> {
-            let v: serde_json::Value =
-                serde_json::from_reader(std::fs::File::open(p).map_err(|e| e.to_string())?)
-                    .map_err(|e| e.to_string())?;
-            if v["version"] != 1 {
-                return Err("Unsupported workspace version".into());
-            }
-            let paths: Vec<PathBuf> =
-                serde_json::from_value(v["databases"].clone()).map_err(|e| e.to_string())?;
-            let mut c = collections::Collections::default();
-            c.load(v["collections"].clone())?;
-            let mut databases = vec![];
-            for path in paths {
-                if databases.iter().any(|d: &Database| d.path == path) {
-                    continue;
-                }
-                let instance = db::open(&path, false)?;
-                databases.push(Database {
-                    path,
-                    instance,
-                    events: vec![],
-                });
-            }
-            self.databases = databases;
-            self.collections = c;
+        }
+        self.settings_target = None;
+        if let Some(i) = self.active {
+            self.databases.remove(i);
+            self.source = self.source.min(self.databases.len().saturating_sub(1));
+            self.other = self.other.min(self.databases.len().saturating_sub(1));
             self.active = if self.databases.is_empty() {
                 None
             } else {
-                Some(0)
+                Some(i.min(self.databases.len() - 1))
             };
-            self.graph_limit = v["graph_limit"].as_u64().unwrap_or(16).clamp(4, 32) as usize;
-            self.monitor = v["monitor"].as_bool().unwrap_or(false);
-            self.tab = Tab::ALL
-                .into_iter()
-                .find(|t| Some(t.name()) == v["tab"].as_str())
-                .unwrap_or(Tab::Overview);
             self.editor = None;
-            self.tools = Default::default();
-            self.stamps.clear();
-            Ok(())
-        })();
-        match result {
-            Ok(()) => self.set_status("Workspace restored", true),
-            Err(e) => self.set_status(e, false),
+            self.confirm_checkpoint = false;
+            self.status("Database closed.", true)
         }
     }
-    fn monitor_tick(&mut self, ctx: &egui::Context) {
-        self.tools.poll(ctx);
-        if self.tools.refresh_needed {
-            self.tools.refresh_needed = false;
-            for d in &mut self.databases {
-                let _ = db::refresh(&mut d.instance);
+    fn refresh(&mut self) {
+        if let Some(i) = self.active {
+            let r = self.databases[i]
+                .refresh()
+                .map(|_| "Database refreshed".into());
+            self.report("Refresh", r)
+        }
+    }
+    fn refresh_all(&mut self) {
+        for d in &mut self.databases {
+            if let Err(e) = d.refresh() {
+                d.event("Refresh", &e, false);
             }
         }
-        if !self.monitor {
+    }
+    fn tick(&mut self) {
+        if !self.monitor || self.busy {
             return;
         }
-        ctx.request_repaint_after(std::time::Duration::from_secs(2));
-        if self.last_poll.elapsed() < std::time::Duration::from_secs(2) {
-            return;
-        }
-        self.last_poll = std::time::Instant::now();
         for d in &mut self.databases {
             if let Ok(m) = std::fs::metadata(&d.path) {
                 if let Ok(t) = m.modified() {
                     let stamp = (m.len(), t);
                     if self.stamps.get(&d.path) != Some(&stamp) {
-                        match db::refresh(&mut d.instance) {
+                        match d.refresh() {
                             Ok(()) => {
                                 self.stamps.insert(d.path.clone(), stamp);
                                 d.event("Monitor", "Refreshed current database", true);
@@ -268,730 +454,1503 @@ impl App {
             }
         }
     }
-    fn set_status(&mut self, msg: impl Into<String>, ok: bool) {
-        self.status = msg.into();
-        self.status_ok = ok;
+    fn save_workspace(&mut self) {
+        if let Some(p) = rfd::FileDialog::new()
+            .add_filter("Workspace", &["json"])
+            .set_file_name("injekt-workspace.json")
+            .save_file()
+        {
+            let v = serde_json::json!({"version":1,"databases":self.databases.iter().map(|d|&d.path).collect::<Vec<_>>(),"collections":self.collections.save(),"graph_limit":self.graph_limit,"monitor":self.monitor,"tab":TABS[self.tab],"engine_settings":self.databases.iter().map(|d|(&d.path,&d.settings)).collect::<Vec<_>>()});
+            let r = (|| -> Result<String, String> {
+                use std::io::Write;
+                let b = serde_json::to_vec_pretty(&v).map_err(|e| e.to_string())?;
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(p)
+                    .and_then(|mut f| f.write_all(&b))
+                    .map_err(|e| e.to_string())?;
+                Ok("Workspace saved".into())
+            })();
+            self.report("Workspace", r)
+        }
     }
-    fn select(&mut self, index: usize) {
-        self.active = Some(index);
-        self.editor = None;
-        self.filter.clear();
-        self.confirm_checkpoint = false;
-    }
-    fn open(&mut self, create: bool) {
-        let dialog = rfd::FileDialog::new().add_filter("Injekt database", &["dat"]);
-        let path = if create {
-            dialog.set_file_name("database.dat").save_file()
-        } else {
-            dialog.pick_file()
-        };
-        let Some(path) = path else { return };
-        if let Some(i) = self.databases.iter().position(|d| d.path == path) {
-            self.select(i);
+    fn load_workspace(&mut self) {
+        if self.busy {
             return;
         }
-        match db::open(&path, create) {
-            Ok(instance) => {
-                let mut d = Database {
-                    path,
-                    instance,
-                    events: vec![],
-                };
-                d.event(
-                    if create { "Create" } else { "Open" },
-                    "Database loaded",
-                    true,
-                );
-                self.databases.push(d);
-                self.select(self.databases.len() - 1);
-                self.tab = Tab::Overview;
-                self.set_status("Database loaded.", true);
+        let Some(p) = rfd::FileDialog::new()
+            .add_filter("Workspace", &["json"])
+            .pick_file()
+        else {
+            return;
+        };
+        let r = (|| -> Result<String, String> {
+            let v: serde_json::Value =
+                serde_json::from_reader(std::fs::File::open(p).map_err(|e| e.to_string())?)
+                    .map_err(|e| e.to_string())?;
+            if v["version"] != 1 {
+                return Err("Unsupported workspace version".into());
             }
-            Err(e) => self.set_status(e, false),
-        }
-    }
-    fn close(&mut self) {
-        if let Some(i) = self.active {
-            self.databases.remove(i);
+            let paths: Vec<PathBuf> =
+                serde_json::from_value(v["databases"].clone()).map_err(|e| e.to_string())?;
+            let mut c = Collections::default();
+            c.load(v["collections"].clone())?;
+            let settings: Vec<(PathBuf, engine::Settings)> = serde_json::from_value(
+                v.get("engine_settings")
+                    .cloned()
+                    .unwrap_or(serde_json::json!([])),
+            )
+            .map_err(|e| e.to_string())?;
+            let mut databases = vec![];
+            for path in paths {
+                if databases.iter().any(|d: &Database| d.path == path) {
+                    continue;
+                }
+                let selected = settings
+                    .iter()
+                    .find(|(p, _)| p == &path)
+                    .map(|(_, s)| s.clone())
+                    .unwrap_or_default();
+                databases.push(Database::load(path, false, selected)?);
+            }
+            self.databases = databases;
+            self.settings_target = None;
+            self.source = 0;
+            self.other = 0;
+            self.measurements.clear();
+            self.collections = c;
             self.active = if self.databases.is_empty() {
                 None
             } else {
-                Some(i.min(self.databases.len() - 1))
+                Some(0)
             };
+            self.graph_limit = v["graph_limit"].as_u64().unwrap_or(16).clamp(4, 32) as usize;
+            self.monitor = v["monitor"].as_bool().unwrap_or(false);
+            self.tab = TABS
+                .iter()
+                .position(|t| Some(*t) == v["tab"].as_str())
+                .unwrap_or(0);
             self.editor = None;
-            self.confirm_checkpoint = false;
-            self.set_status("Database closed.", true);
-        }
+            self.base = None;
+            self.draft.clear();
+            self.undo.clear();
+            self.redo.clear();
+            self.stamps.clear();
+            Ok("Workspace restored".into())
+        })();
+        self.report("Workspace", r)
     }
-    fn operation(&mut self, action: &str, result: Result<(), String>) {
-        let (msg, ok) = match result {
-            Ok(()) => (format!("{action} completed."), true),
-            Err(e) => (format!("{action}: {e}"), false),
+    fn edit(&mut self, e: Edit, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.writable() {
+            return;
+        }
+        let (k, v) = match &e {
+            Edit::Insert => (String::new(), String::new()),
+            Edit::Update(p) | Edit::Delete(p) => p.clone(),
         };
-        if let Some(i) = self.active {
-            self.databases[i].event(action, &msg, ok);
-        }
-        self.set_status(msg, ok);
+        Self::set(&self.key, k, w, cx);
+        Self::set(&self.value, v, w, cx);
+        self.editor = Some(e);
     }
-    fn refresh(&mut self) {
-        if let Some(i) = self.active {
-            let r = db::refresh(&mut self.databases[i].instance);
-            self.operation("Refresh", r);
+    fn submit(&mut self, cx: &App) {
+        if !self.writable() {
+            return;
         }
-    }
-    fn export(&mut self) {
-        let Some(i) = self.active else { return };
-        if let Some(path) = rfd::FileDialog::new()
-            .add_filter("Legacy Injekt snapshot", &["dat"])
-            .set_file_name("export.dat")
-            .save_file()
-        {
-            let r = self.databases[i]
-                .instance
-                .export_legacy(path)
-                .map_err(|e| e.to_string());
-            self.operation("Legacy export", r);
-        }
-    }
-    fn checkpoint(&mut self) {
-        if let Some(i) = self.active {
-            let r = self.databases[i]
-                .instance
-                .write_all()
-                .map_err(|e| e.to_string());
-            self.operation("Checkpoint", r);
-        }
-        self.confirm_checkpoint = false;
-    }
-    fn submit(&mut self) {
-        let (Some(i), Some(editor)) = (self.active, self.editor.clone()) else {
+        let (Some(i), Some(e)) = (self.active, self.editor.clone()) else {
             return;
         };
-        let d = &mut self.databases[i].instance;
-        let (action, r) = match editor {
-            Editor::Insert => ("Insert", db::insert(d, &self.key, &self.value)),
-            Editor::Edit(old) => ("Update", db::change(d, &old, Some(&self.value))),
-            Editor::Delete(old) => ("Delete", db::change(d, &old, None)),
+        let k = Self::text(&self.key, cx);
+        let v = Self::text(&self.value, cx);
+        let Some(d) = self.databases[i].instance.as_mut() else {
+            self.status("Read-only database", false);
+            return;
+        };
+        let (a, r) = match e {
+            Edit::Insert => ("Insert", db::insert(d, &k, &v)),
+            Edit::Update(p) => ("Update", db::change(d, &p, Some(&v))),
+            Edit::Delete(p) => ("Delete", db::change(d, &p, None)),
         };
         if r.is_ok() {
-            self.editor = None;
+            self.editor = None
         }
-        self.operation(action, r);
+        self.report(a, r.map(|_| "Committed".into()));
     }
-    fn edit(&mut self, editor: Editor) {
-        match &editor {
-            Editor::Insert => {
-                self.key.clear();
-                self.value.clear();
-            }
-            Editor::Edit(p) | Editor::Delete(p) => {
-                self.key = p.0.clone();
-                self.value = p.1.clone();
-            }
+    fn job(
+        &mut self,
+        cx: &mut Context<Self>,
+        action: &str,
+        refresh: bool,
+        f: impl FnOnce() -> Result<String, String> + Send + 'static,
+    ) {
+        if self.busy {
+            return;
         }
-        self.editor = Some(editor);
-    }
-    fn sidebar(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(7.);
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("OBJECT EXPLORER")
-                    .small()
-                    .strong()
-                    .color(MUTED),
-            );
+        self.busy = true;
+        self.output = format!("{action} running...");
+        let action = action.to_owned();
+        let task = cx.background_executor().spawn(async move {
+            let t = Instant::now();
+            let r = f();
+            (r, t.elapsed())
         });
-        ui.separator();
-        ui.horizontal(|ui| {
-            if ui.small_button("+ New").clicked() {
-                self.open(true);
-            }
-            if ui.small_button("Open").clicked() {
-                self.open(false);
-            }
-        });
-        ui.add_space(8.);
-        ui.label(RichText::new("LOCAL DATABASES").small().color(MUTED));
-        let mut choice = None;
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            for (i, d) in self.databases.iter().enumerate() {
-                let selected = self.active == Some(i);
-                if ui
-                    .selectable_label(selected, format!("▣  {}", d.name()))
-                    .on_hover_text(d.path.display().to_string())
-                    .clicked()
-                {
-                    choice = Some((i, Tab::Overview));
+        cx.spawn(async move |this, cx| {
+            let (r, t) = task.await;
+            let _ = this.update(cx, |a, cx| {
+                a.busy = false;
+                let ok = r.is_ok();
+                if action == "Cold open" {
+                    a.measurements
+                        .push((action.clone(), t.as_secs_f64() * 1000.));
+                    if a.measurements.len() > 1000 {
+                        a.measurements.remove(0);
+                    }
                 }
-                if selected {
-                    ui.indent(i, |ui| {
-                        for t in Tab::ALL {
-                            if ui
-                                .selectable_label(self.tab == t, format!("›  {}", t.name()))
-                                .clicked()
-                            {
-                                choice = Some((i, t));
-                            }
-                        }
-                    });
+                a.output = format!(
+                    "{action} ({:.2} ms): {}",
+                    t.as_secs_f64() * 1000.,
+                    r.unwrap_or_else(|e| e)
+                );
+                if refresh && ok {
+                    a.refresh_all();
                 }
-            }
-        });
-        if let Some((i, t)) = choice {
-            if self.active != Some(i) {
-                self.select(i);
-            }
-            self.tab = t;
-        }
-        if self.databases.is_empty() {
-            ui.add_space(12.);
-            ui.label(RichText::new("No databases open").color(MUTED));
-        }
-    }
-    fn metric(ui: &mut egui::Ui, title: &str, value: String) {
-        egui::Frame::new()
-            .fill(PANEL)
-            .corner_radius(5)
-            .inner_margin(14)
-            .show(ui, |ui| {
-                ui.set_min_width(105.);
-                ui.label(RichText::new(title).small().color(MUTED));
-                ui.label(RichText::new(value).size(23.).strong().color(BLUE));
+                a.status(
+                    format!("{action} {}", if ok { "completed" } else { "failed" }),
+                    ok,
+                );
+                cx.notify();
             });
+        })
+        .detach();
     }
-    fn dashboard(&self, ui: &mut egui::Ui, i: usize) {
+    fn metric(label: &str, v: String) -> Div {
+        panel()
+            .min_w(px(110.))
+            .child(muted(label.to_owned()))
+            .child(
+                div()
+                    .text_2xl()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(BLUE))
+                    .child(v),
+            )
+    }
+    fn dashboard(&self, i: usize) -> Div {
         let d = &self.databases[i];
-        let payload: u64 = d
+        let payload = d
             .pairs()
             .iter()
-            .map(|(k, v)| (k.len() + v.len()) as u64)
-            .sum();
-        ui.heading("Database dashboard");
-        ui.label(RichText::new(d.path.display().to_string()).color(MUTED));
-        ui.add_space(12.);
-        ui.horizontal_wrapped(|ui| {
-            Self::metric(ui, "ENTRIES", d.pairs().len().to_string());
-            Self::metric(ui, "FILE SIZE", bytes(d.size()));
-            Self::metric(ui, "KEY + VALUE BYTES", bytes(payload));
-            Self::metric(ui, "SESSION OPERATIONS", d.events.len().to_string());
-        });
-        ui.add_space(20.);
-        ui.heading("Database overview");
-        ui.label("Embedded local key-value storage");
-        ui.label("Injekt2 0.8.0 · UTF-8 strings · durable snapshots");
-        ui.add_space(12.);
-        ui.heading("Recent activity");
-        for e in d.events.iter().rev().take(8) {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(&e.time).color(MUTED));
-                ui.label(RichText::new(&e.action).color(if e.ok {
-                    GREEN
-                } else {
-                    Color32::LIGHT_RED
-                }));
-                ui.label(&e.detail);
-            });
-            ui.separator();
-        }
+            .map(|p| p.0.len() + p.1.len())
+            .sum::<usize>();
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(heading("Database dashboard"))
+            .child(muted(d.path.display().to_string()))
+            .child(muted(if d.settings.read_only {
+                "Read-only session"
+            } else {
+                "Read/write session"
+            }))
+            .child(
+                row()
+                    .child(Self::metric("ENTRIES", d.pairs().len().to_string()))
+                    .child(Self::metric("FILE SIZE", bytes(d.size())))
+                    .child(Self::metric("KEY + VALUE BYTES", bytes(payload as u64)))
+                    .child(Self::metric(
+                        "SESSION OPERATIONS",
+                        d.events.len().to_string(),
+                    )),
+            )
+            .child(heading("Database overview"))
+            .child("Embedded local key-value storage")
+            .child(muted("Injekt2 1.0.0 · UTF-8 strings · durable snapshots"))
+            .child(heading("Recent activity"))
+            .children(d.events.iter().rev().take(8).map(event_row))
     }
-    fn data(&mut self, ui: &mut egui::Ui, i: usize) {
-        ui.horizontal(|ui| {
-            ui.heading("Key / value editor");
-            if ui.button("+ Insert").clicked() {
-                self.edit(Editor::Insert);
-            }
-            if ui.button("Refresh").clicked() {
-                self.refresh();
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.label("Filter");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.filter)
-                    .hint_text("Search keys or values")
-                    .desired_width(250.),
-            );
-            ui.checkbox(&mut self.show_values, "Show values");
-            egui::ComboBox::from_id_salt("search_mode")
-                .selected_text(["Contains", "Exact", "Prefix", "Suffix", "Regex"][self.search_mode])
-                .show_ui(ui, |ui| {
-                    for (i, s) in ["Contains", "Exact", "Prefix", "Suffix", "Regex"]
-                        .iter()
-                        .enumerate()
-                    {
-                        ui.selectable_value(&mut self.search_mode, i, *s);
-                    }
-                });
-        });
-        let d = &self.databases[i];
-        let query = self.filter.to_lowercase();
-        let regex = regex::RegexBuilder::new(&self.filter)
-            .case_insensitive(true)
-            .build();
-        if self.search_mode == 4 {
-            if let Err(e) = &regex {
-                ui.colored_label(Color32::LIGHT_RED, e.to_string());
-            }
-        }
-        let matches_text = |s: &str| {
-            let lower = s.to_lowercase();
-            match self.search_mode {
-                1 => lower == query,
-                2 => lower.starts_with(&query),
-                3 => lower.ends_with(&query),
-                4 => regex.as_ref().is_ok_and(|r| r.is_match(s)),
-                _ => lower.contains(&query),
+    fn data(&mut self, i: usize, cx: &mut Context<Self>) -> Div {
+        let q = Self::text(&self.filter, cx);
+        let lower = q.to_lowercase();
+        let re = regex::RegexBuilder::new(&q).case_insensitive(true).build();
+        let mode = self.search;
+        let matcher = |s: &str| {
+            let l = s.to_lowercase();
+            match mode {
+                1 => l == lower,
+                2 => l.starts_with(&lower),
+                3 => l.ends_with(&lower),
+                4 => re.as_ref().is_ok_and(|r| r.is_match(s)),
+                _ => l.contains(&lower),
             }
         };
-        let matches: Vec<_> = d
+        let indices: Vec<usize> = self.databases[i]
             .pairs()
             .iter()
-            .filter(|(k, v)| {
-                query.is_empty() || matches_text(k) || (self.show_values && matches_text(v))
-            })
+            .enumerate()
+            .filter(|(_, p)| q.is_empty() || matcher(&p.0) || (self.show_values && matcher(&p.1)))
+            .map(|(j, _)| j)
             .collect();
-        ui.label(
-            RichText::new(format!("{} of {} entries", matches.len(), d.pairs().len())).color(MUTED),
-        );
-        let mut edit = None;
-        egui::Frame::new()
-            .fill(PANEL)
-            .inner_margin(8)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.strong("KEY");
-                    ui.add_space(100.);
-                    ui.strong("VALUE / UTF-8 SIZE");
-                });
-                ui.separator();
-                egui::ScrollArea::vertical().id_salt("data_grid").show_rows(
-                    ui,
-                    32.,
-                    matches.len(),
-                    |ui, range| {
-                        for n in range {
-                            let p = matches[n];
-                            ui.push_id(n, |ui| {
-                                ui.horizontal(|ui| {
-                                    let width = (ui.available_width() * 0.30).clamp(85., 230.);
-                                    ui.add_sized(
-                                        [width, 25.],
-                                        egui::Label::new(
-                                            RichText::new(short(&p.0, 42)).monospace(),
-                                        )
-                                        .truncate(),
+        let count = indices.len();
+        let total = self.databases[i].pairs().len();
+        let controls = row()
+            .child(muted(if self.databases[i].settings.read_only {
+                "Read-only"
+            } else {
+                "Read/write"
+            }))
+            .child(heading("Key / value editor"))
+            .child(btn("insert", "+ Insert", false, cx, |a, w, c| {
+                a.edit(Edit::Insert, w, c)
+            }))
+            .child(btn("refresh-data", "Refresh", false, cx, |a, _, _| {
+                a.refresh()
+            }));
+        let filter = row()
+            .child("Filter")
+            .child(div().w(px(260.)).child(Input::new(&self.filter)))
+            .child(btn(
+                "search-mode",
+                SEARCH[self.search],
+                false,
+                cx,
+                |a, _, _| a.search = (a.search + 1) % 5,
+            ))
+            .child(btn(
+                "show-values",
+                if self.show_values {
+                    "Hide values"
+                } else {
+                    "Show values"
+                },
+                self.show_values,
+                cx,
+                |a, _, _| a.show_values = !a.show_values,
+            ));
+        let mut root = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(controls)
+            .child(filter)
+            .child(muted(format!("{count} of {total} entries")));
+        if mode == 4 {
+            if let Err(e) = re {
+                root = root.child(div().text_color(rgb(0xff8585)).child(e.to_string()));
+            }
+        }
+        if let Some(e) = self.editor.clone() {
+            let delete = matches!(e, Edit::Delete(_));
+            let insert = matches!(e, Edit::Insert);
+            root = root.child(
+                panel()
+                    .child(heading(if delete {
+                        "Confirm delete"
+                    } else if insert {
+                        "Insert entry"
+                    } else {
+                        "Edit entry"
+                    }))
+                    .child("Key")
+                    .child(Input::new(&self.key).disabled(!insert))
+                    .when(!delete, |d| {
+                        d.child("Value")
+                            .child(div().h(px(110.)).child(Input::new(&self.value)))
+                            .child(muted("Leading and trailing whitespace is trimmed."))
+                    })
+                    .when(delete, |d| d.child("Permanently delete this entry?"))
+                    .child(
+                        row()
+                            .child(btn(
+                                "commit-edit",
+                                if delete { "Confirm delete" } else { "Commit" },
+                                true,
+                                cx,
+                                |a, _, c| a.submit(c),
+                            ))
+                            .child(btn("cancel-edit", "Cancel", false, cx, |a, _, _| {
+                                a.editor = None
+                            })),
+                    ),
+            );
+        }
+        let shown = self.show_values;
+        root.child(
+            row()
+                .bg(rgb(PANEL))
+                .p_2()
+                .child(div().w(px(230.)).child("KEY"))
+                .child(div().flex_1().child("VALUE / UTF-8 SIZE")),
+        )
+        .child(
+            uniform_list(
+                "data-grid",
+                count,
+                cx.processor(move |a, range: std::ops::Range<usize>, _, cx| {
+                    range
+                        .filter_map(|n| {
+                            let j = *indices.get(n)?;
+                            let p = a.databases.get(i)?.pairs().get(j)?.clone();
+                            let ep = p.clone();
+                            let dp = p.clone();
+                            Some(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .h(px(34.))
+                                    .px_2()
+                                    .gap_2()
+                                    .border_b_1()
+                                    .border_color(rgb(BORDER))
+                                    .child(
+                                        div().w(px(230.)).overflow_hidden().child(short(&p.0, 42)),
                                     )
-                                    .on_hover_text(&p.0);
-                                    let width = (ui.available_width() - 115.).max(60.);
-                                    let value = if self.show_values {
+                                    .child(div().flex_1().overflow_hidden().child(if shown {
                                         short(&p.1, 80)
                                     } else {
                                         format!("Hidden · {}", bytes(p.1.len() as u64))
-                                    };
-                                    ui.add_sized([width, 25.], egui::Label::new(value).truncate());
-                                    if ui.small_button("Edit").clicked() {
-                                        edit = Some(Editor::Edit(p.clone()));
-                                    }
-                                    if ui.small_button("Delete").clicked() {
-                                        edit = Some(Editor::Delete(p.clone()));
-                                    }
-                                });
-                            });
-                        }
-                    },
-                );
-            });
-        if let Some(e) = edit {
-            self.edit(e);
-        }
+                                    }))
+                                    .child(btn(("edit", j), "Edit", false, cx, move |a, w, c| {
+                                        a.edit(Edit::Update(ep.clone()), w, c)
+                                    }))
+                                    .child(btn(
+                                        ("delete", j),
+                                        "Delete",
+                                        false,
+                                        cx,
+                                        move |a, w, c| a.edit(Edit::Delete(dp.clone()), w, c),
+                                    )),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .h(px(420.)),
+        )
     }
-    fn properties(&self, ui: &mut egui::Ui, i: usize) {
+    fn properties(&self, i: usize) -> Div {
         let d = &self.databases[i];
-        ui.heading("Database properties");
-        ui.add_space(12.);
-        egui::Grid::new("props")
-            .striped(true)
-            .spacing([24., 12.])
-            .show(ui, |ui| {
-                for (k, v) in [
-                    ("Name", d.name()),
-                    ("Path", d.path.display().to_string()),
-                    ("Storage engine", "Injekt2 0.8.0".into()),
-                    ("Model", "String key / string value".into()),
-                    ("File size", bytes(d.size())),
-                    ("Entry count", d.pairs().len().to_string()),
-                    ("Scope", "Local filesystem".into()),
-                    ("Concurrency", "Cooperating Injekt2 processes".into()),
-                ] {
-                    ui.label(RichText::new(k).color(MUTED));
-                    ui.label(v);
-                    ui.end_row();
-                }
-            });
+        let pairs = [
+            ("Name", d.name()),
+            ("Path", d.path.display().to_string()),
+            ("Storage engine", "Injekt2 1.0.0".into()),
+            (
+                "Access",
+                if d.settings.read_only {
+                    "Read-only".into()
+                } else {
+                    "Read/write".into()
+                },
+            ),
+            ("Model", "String key / string value".into()),
+            ("File size", bytes(d.size())),
+            ("Entry count", d.pairs().len().to_string()),
+            ("Scope", "Local filesystem".into()),
+            ("Concurrency", "Cooperating Injekt2 processes".into()),
+        ];
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(heading("Database properties"))
+            .children(pairs.into_iter().map(|(k, v)| {
+                row()
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .py_2()
+                    .child(div().w(px(160.)).text_color(rgb(MUTED)).child(k))
+                    .child(v)
+            }))
     }
-    fn visualization(&mut self, ui: &mut egui::Ui, i: usize) {
-        ui.heading("Database visualization");
-        ui.label(RichText::new("One database connected to its stored keys. Edges represent membership, not foreign keys.").color(MUTED));
-        ui.add(egui::Slider::new(&mut self.graph_limit, 4..=32).text("Maximum visible keys"));
+    fn visual(&self, i: usize, window: &Window, cx: &mut Context<Self>) -> Div {
         let d = &self.databases[i];
-        let rows = d.pairs();
-        let n = rows.len().min(self.graph_limit);
-        let w = ui.available_width().max(300.);
+        let n = d.pairs().len().min(self.graph_limit);
+        let width = (f32::from(window.viewport_size().width) - self.sidebar_width - 40.).max(300.);
         let height = 350.;
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(w, height), egui::Sense::hover());
-        let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 5., PANEL);
-        let center = Pos2::new(rect.left() + 90., rect.center().y);
-        let root = Rect::from_center_size(center, Vec2::new(145., 54.));
-        painter.rect_filled(root, 6., Color32::from_rgb(32, 86, 135));
-        painter.text(
-            center,
-            Align2::CENTER_CENTER,
-            short(&d.name(), 21),
-            FontId::proportional(13.),
-            Color32::WHITE,
-        );
-        if n == 0 {
-            painter.text(
-                rect.center(),
-                Align2::CENTER_CENTER,
-                "No stored keys",
-                FontId::proportional(14.),
-                MUTED,
-            );
-        }
-        let cols = if w > 720. {
+        let cols = if width > 720. {
             4
-        } else if w > 530. {
+        } else if width > 530. {
             3
         } else {
             2
         };
-        let max_per_col = (n + cols - 1) / cols;
-        let span = (w - 190.) / cols as f32;
-        for (j, (k, v)) in rows.iter().take(n).enumerate() {
-            let c = j % cols;
-            let r = j / cols;
-            let step = (height - 32.) / max_per_col.max(1) as f32;
-            let node = Pos2::new(
-                rect.left() + 180. + span * (c as f32 + 0.5),
-                rect.top() + 16. + step * (r as f32 + 0.5),
+        let per_col = n.div_ceil(cols).max(1);
+        let span = (width - 190.) / cols as f32;
+        let step = (height - 32.) / per_col as f32;
+        let coords: Vec<(f32, f32)> = (0..n)
+            .map(|j| {
+                (
+                    180. + span * (j % cols) as f32,
+                    16. + step * (j / cols) as f32 + step / 2.,
+                )
+            })
+            .collect();
+        let edges = coords.clone();
+        let mut graph = div()
+            .relative()
+            .h(px(height))
+            .w_full()
+            .bg(rgb(PANEL))
+            .rounded_sm()
+            .overflow_hidden()
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, w, _| {
+                        for (x, y) in &edges {
+                            let mut p = PathBuilder::stroke(px(1.));
+                            p.move_to(bounds.origin + point(px(162.5), px(height / 2.)));
+                            p.line_to(bounds.origin + point(px(*x + 4.), px(*y)));
+                            if let Ok(p) = p.build() {
+                                w.paint_path(p, rgb(BORDER));
+                            }
+                        }
+                    },
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px(17.5))
+                    .top(px(height / 2. - 27.))
+                    .w(px(145.))
+                    .h(px(54.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(rgb(0x205687))
+                    .rounded_sm()
+                    .child(short(&d.name(), 21)),
             );
-            let nr =
-                Rect::from_center_size(node, Vec2::new((span - 8.).max(30.), step.min(42.) - 4.));
-            painter.line_segment(
-                [root.right_center(), nr.left_center()],
-                Stroke::new(1.0_f32, Color32::from_rgb(66, 88, 110)),
+        if n == 0 {
+            graph = graph.child(
+                div()
+                    .absolute()
+                    .left(px(190.))
+                    .top(px(166.))
+                    .text_color(rgb(MUTED))
+                    .child("No stored keys"),
             );
-            painter.rect_filled(nr, 4., Color32::from_rgb(46, 62, 79));
+        }
+        for (j, ((k, v), (x, y))) in d.pairs().iter().take(n).zip(coords).enumerate() {
+            let key = k.clone();
             let label = if span > 90. {
-                format!("{}  ·  {}", short(k, 12), bytes(v.len() as u64))
+                format!("{} · {}", short(k, 12), bytes(v.len() as u64))
             } else {
                 short(k, 8)
             };
-            painter.text(
-                node,
-                Align2::CENTER_CENTER,
-                label,
-                FontId::proportional(11.),
-                Color32::WHITE,
+            let nh = step.min(42.) - 4.;
+            graph = graph.child(
+                div()
+                    .absolute()
+                    .left(px(x + 4.))
+                    .top(px(y - nh / 2.))
+                    .w(px((span - 8.).max(30.)))
+                    .h(px(nh))
+                    .child(
+                        btn(("node", j), label, false, cx, move |a, w, c| {
+                            Self::set(&a.filter, key.clone(), w, c);
+                            a.search = 1;
+                            a.tab = 1;
+                        })
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .overflow_hidden()
+                        .text_xs(),
+                    ),
             );
-            let resp = ui
-                .interact(nr, ui.id().with(("node", j)), egui::Sense::click())
-                .on_hover_text(format!("Key: {}\nValue size: {}", k, bytes(v.len() as u64)));
-            if resp.clicked() {
-                self.filter = k.clone();
-                self.tab = Tab::Data;
-            }
         }
-        ui.label(format!("Showing {n} of {} keys", rows.len()));
-        ui.add_space(15.);
-        ui.heading("Largest values by UTF-8 byte length");
-        let mut top: Vec<_> = rows.iter().collect();
+        let mut top: Vec<_> = d.pairs().iter().collect();
         top.sort_unstable_by_key(|p| std::cmp::Reverse(p.1.len()));
         let max = top.first().map(|p| p.1.len()).unwrap_or(1).max(1);
-        for (k, v) in top.into_iter().take(10) {
-            ui.horizontal(|ui| {
-                ui.add_sized([145., 20.], egui::Label::new(short(k, 22)).truncate());
-                ui.add(
-                    egui::ProgressBar::new(v.len() as f32 / max as f32)
-                        .desired_width((ui.available_width() - 85.).max(40.))
-                        .fill(BLUE),
-                );
-                ui.label(bytes(v.len() as u64));
-            });
-        }
-    }
-    fn activity(&self, ui: &mut egui::Ui, i: usize) {
-        ui.heading("Session activity");
-        ui.label("Operations performed by this application; not a persistent database audit log.");
-        ui.separator();
-        for e in self.databases[i].events.iter().rev() {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(&e.time).color(MUTED));
-                ui.label(RichText::new(&e.action).color(if e.ok {
-                    GREEN
-                } else {
-                    Color32::LIGHT_RED
-                }));
-                ui.label(&e.detail);
-            });
-            ui.separator();
-        }
-    }
-    fn maintenance(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Database maintenance");
-        ui.add_space(12.);
-        ui.label("Refresh reads committed changes from other cooperating processes.");
-        if ui.button("Refresh database").clicked() {
-            self.refresh();
-        }
-        ui.separator();
-        ui.label("Checkpoint compacts the database into a durable native snapshot. Keep backups before upgrading older files.");
-        if ui.button("Force checkpoint").clicked() {
-            self.confirm_checkpoint = true;
-        }
-        if self.confirm_checkpoint {
-            ui.horizontal(|ui| {
-                ui.label("Confirm checkpoint?");
-                if ui.button("Confirm").clicked() {
-                    self.checkpoint();
-                }
-                if ui.button("Cancel").clicked() {
-                    self.confirm_checkpoint = false;
-                }
-            });
-        }
-        ui.separator();
-        ui.label("Legacy export creates a separate .dat file readable by older Injekt versions. It does not retain checksums or journal history.");
-        if ui.button("Export legacy snapshot…").clicked() {
-            self.export();
-        }
-        ui.separator();
-        ui.label(
-            RichText::new(
-                "No SQL, tables, joins, server connections or cross-database transactions.",
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(heading("Database visualization"))
+            .child(muted("Database-to-key membership, not foreign keys."))
+            .child(
+                row()
+                    .child(btn("graph-less", "−", false, cx, |a, _, _| {
+                        a.graph_limit = a.graph_limit.saturating_sub(4).max(4)
+                    }))
+                    .child(format!("Maximum visible keys: {}", self.graph_limit))
+                    .child(btn("graph-more", "+", false, cx, |a, _, _| {
+                        a.graph_limit = (a.graph_limit + 4).min(32)
+                    })),
             )
-            .color(MUTED),
-        );
+            .child(graph)
+            .child(muted(format!("Showing {n} of {} keys", d.pairs().len())))
+            .child(heading("Largest values by UTF-8 byte length"))
+            .children(top.into_iter().take(10).map(|(k, v)| {
+                row()
+                    .child(div().w(px(145.)).child(short(k, 22)))
+                    .child(
+                        div()
+                            .w(px(220. * v.len() as f32 / max as f32))
+                            .h(px(12.))
+                            .bg(rgb(BLUE)),
+                    )
+                    .child(bytes(v.len() as u64))
+            }))
     }
-    fn editor_window(&mut self, ctx: &egui::Context) {
-        if let Some(e) = self.editor.clone() {
-            let mut open = true;
-            let title = match e {
-                Editor::Insert => "Insert entry",
-                Editor::Edit(_) => "Edit entry",
-                Editor::Delete(_) => "Delete entry",
-            };
-            egui::Window::new(title)
-                .open(&mut open)
-                .collapsible(false)
-                .resizable(true)
-                .default_width(450.)
-                .show(ctx, |ui| {
-                    ui.label("Key");
-                    ui.add_enabled(
-                        matches!(e, Editor::Insert),
-                        egui::TextEdit::singleline(&mut self.key).desired_width(f32::INFINITY),
-                    );
-                    if matches!(e, Editor::Delete(_)) {
-                        ui.label(
-                            RichText::new("Permanently delete this entry?")
-                                .color(Color32::LIGHT_RED),
-                        );
-                    } else {
-                        ui.label("Value");
-                        ui.add(
-                            egui::TextEdit::multiline(&mut self.value)
-                                .desired_rows(6)
-                                .desired_width(f32::INFINITY),
-                        );
-                        ui.label(
-                            RichText::new("Leading and trailing whitespace is trimmed.")
-                                .small()
-                                .color(MUTED),
-                        );
-                    }
-                    ui.horizontal(|ui| {
-                        if ui
-                            .button(if matches!(e, Editor::Delete(_)) {
-                                "Confirm delete"
-                            } else {
-                                "Commit"
-                            })
-                            .clicked()
+    fn maintenance(&self, cx: &mut Context<Self>) -> Div {
+        let mut out = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(heading("Database maintenance"))
+            .child(muted(
+                "Refresh reads committed changes from cooperating processes.",
+            ))
+            .child(btn(
+                "maint-refresh",
+                "Refresh database",
+                false,
+                cx,
+                |a, _, _| a.refresh(),
+            ))
+            .child(btn(
+                "legacy-export",
+                "Export legacy snapshot...",
+                false,
+                cx,
+                |a, _, c| {
+                    if let Some(i) = a.active {
+                        if let Some(dest) = rfd::FileDialog::new()
+                            .add_filter("Legacy DAT", &["dat"])
+                            .set_file_name("export.dat")
+                            .save_file()
                         {
-                            self.submit();
+                            let p = a.databases[i].path.clone();
+                            a.job(c, "Legacy export", false, move || {
+                                let mut d = db::open(&p, false)?;
+                                d.export_legacy(dest).map_err(|e| e.to_string())?;
+                                Ok("Exported".into())
+                            })
                         }
-                        if ui.button("Cancel").clicked() {
-                            self.editor = None;
-                        }
-                    });
-                    if !self.status_ok {
-                        ui.label(RichText::new(&self.status).color(Color32::LIGHT_RED));
                     }
-                });
-            if !open {
-                self.editor = None;
-            }
+                },
+            ));
+        if let Some(i) = self.active {
+            out = out.child(self.integrity_ui(i, cx));
         }
+        out.child(
+            panel()
+                .child(heading("Operation output"))
+                .children(self.output.lines().map(|s| div().child(s.to_owned()))),
+        )
+        .child(muted(
+            "No SQL, tables, joins, servers or cross-database transactions.",
+        ))
     }
 }
-impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.monitor_tick(ctx);
-        egui::TopBottomPanel::top("menu").show(ctx, |ui| {
-            egui::menu::bar(ui, |ui| {
-                ui.label(RichText::new("INJEKT ADMIN").strong().color(BLUE));
-                ui.separator();
-                ui.menu_button("File", |ui| {
-                    if ui.button("Save workspace as...").clicked() {
-                        self.save_workspace();
-                        ui.close_menu();
-                    }
-                    if ui.button("Open workspace...").clicked() {
-                        self.load_workspace();
-                        ui.close_menu();
-                    }
-                    if ui.button("New database…").clicked() {
-                        self.open(true);
-                        ui.close_menu();
-                    }
-                    if ui.button("Open database…").clicked() {
-                        self.open(false);
-                        ui.close_menu();
-                    }
-                    if ui
-                        .add_enabled(self.active.is_some(), egui::Button::new("Close database"))
-                        .clicked()
-                    {
-                        self.close();
-                        ui.close_menu();
-                    }
-                });
-                ui.menu_button("Tools", |ui| {
-                    if ui
-                        .add_enabled(self.active.is_some(), egui::Button::new("Refresh"))
-                        .clicked()
-                    {
-                        self.refresh();
-                        ui.close_menu();
-                    }
-                    if ui
-                        .add_enabled(self.active.is_some(), egui::Button::new("Maintenance"))
-                        .clicked()
-                    {
-                        self.tab = Tab::Maintenance;
-                        ui.close_menu();
-                    }
-                });
-                ui.menu_button("Help", |ui| {
-                    ui.label("Injekt Admin 0.2.0");
-                    ui.label("Uses the real Injekt2 0.8.0 library.");
-                });
-            });
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui.button("+ Create").clicked() {
-                    self.open(true);
-                }
-                if ui.button("Open…").clicked() {
-                    self.open(false);
-                }
-                if ui
-                    .add_enabled(self.active.is_some(), egui::Button::new("Refresh"))
-                    .clicked()
-                {
-                    self.refresh();
-                }
-                if ui
-                    .add_enabled(self.active.is_some(), egui::Button::new("Close"))
-                    .clicked()
-                {
-                    self.close();
-                }
-                ui.separator();
-                ui.checkbox(&mut self.monitor, "Auto-refresh (2s)");
-            });
-        });
-        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(if self.status_ok { "●" } else { "!" }).color(
-                    if self.status_ok {
-                        GREEN
-                    } else {
-                        Color32::LIGHT_RED
+fn event_row(e: &Event) -> Div {
+    row()
+        .border_b_1()
+        .border_color(rgb(BORDER))
+        .py_1()
+        .child(muted(e.time.clone()))
+        .child(
+            div()
+                .text_color(rgb(if e.ok { 0x5bbc97 } else { 0xff8585 }))
+                .child(e.action.clone()),
+        )
+        .child(e.detail.clone())
+}
+impl Admin {
+    fn collections_ui(&self, cx: &mut Context<Self>) -> Div {
+        let mut out = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(heading("Data Collections"))
+            .child(muted(
+                "Build named, ordered collections of borrowed Injekt key-value slices (Blob).",
+            ))
+            .child(
+                row()
+                    .child(div().w(px(210.)).child(Input::new(&self.name)))
+                    .child(div().w(px(160.)).child(Input::new(&self.category)))
+                    .child(btn(
+                        "new-collection",
+                        "+ New collection",
+                        false,
+                        cx,
+                        |a, _, c| {
+                            let n = Self::text(&a.name, c).trim().to_owned();
+                            if n.is_empty() || a.collections.items.iter().any(|d| d.name == n) {
+                                a.status("Enter a unique, nonempty name.", false);
+                                return;
+                            }
+                            a.collections.items.push(Definition {
+                                name: n,
+                                category: Self::text(&a.category, c),
+                                sources: vec![],
+                            });
+                            a.collections.active = Some(a.collections.items.len() - 1);
+                        },
+                    )),
+            );
+        let mut tabs = row();
+        for (i, d) in self.collections.items.iter().enumerate() {
+            tabs = tabs.child(btn(
+                ("collection", i),
+                d.name.clone(),
+                self.collections.active == Some(i),
+                cx,
+                move |a, w, c| {
+                    a.collections.active = Some(i);
+                    Self::set(&a.lookup, String::new(), w, c);
+                    Self::set(
+                        &a.category_edit,
+                        a.collections.items[i].category.clone(),
+                        w,
+                        c,
+                    );
+                },
+            ));
+        }
+        out = out.child(tabs);
+        let mut groups = panel()
+            .child(heading("Collection Groups (BlobCollection)"))
+            .child(
+                row()
+                    .child(div().w(px(220.)).child(Input::new(&self.group_name)))
+                    .child(btn("new-group", "New group", false, cx, |a, _, c| {
+                        let n = Self::text(&a.group_name, c).trim().to_owned();
+                        if !n.is_empty() && !a.collections.groups.iter().any(|g| g.0 == n) {
+                            a.collections.groups.push((n, vec![]));
+                            a.group = a.collections.groups.len() - 1;
+                        }
+                    })),
+            );
+        for (i, (name, members)) in self.collections.groups.iter().enumerate() {
+            let mut g = panel().child(row().child(heading(name.clone())).child(btn(
+                ("remove-group", i),
+                "Remove group",
+                false,
+                cx,
+                move |a, _, _| {
+                    a.collections.groups.remove(i);
+                    a.group = 0;
+                },
+            )));
+            for (j, d) in self.collections.items.iter().enumerate() {
+                let name = d.name.clone();
+                let selected = members.contains(&name);
+                g = g.child(btn(
+                    SharedString::from(format!("group-{i}-{j}")),
+                    format!("{} {name}", if selected { "[x]" } else { "[ ]" }),
+                    selected,
+                    cx,
+                    move |a, _, _| {
+                        let m = &mut a.collections.groups[i].1;
+                        if m.contains(&name) {
+                            m.retain(|n| n != &name);
+                        } else {
+                            m.push(name.clone());
+                        }
                     },
                 ));
-                ui.label(&self.status);
-            });
-        });
-        egui::SidePanel::left("browser")
-            .resizable(true)
-            .default_width(225.)
-            .min_width(165.)
-            .show(ctx, |ui| self.sidebar(ui));
-        egui::CentralPanel::default().show(ctx, |ui| {
-            if let Some(i) = self.active {
-                ui.horizontal_wrapped(|ui| {
-                    for t in Tab::ALL {
-                        if ui.selectable_label(self.tab == t, t.name()).clicked() {
-                            self.tab = t;
-                        }
-                    }
-                });
-                ui.separator();
-                ui.add_space(7.);
-                if self.tab == Tab::Data {
-                    self.data(ui, i);
-                } else {
-                    egui::ScrollArea::vertical().show(ui, |ui| match self.tab {
-                        Tab::Overview => self.dashboard(ui, i),
-                        Tab::Properties => self.properties(ui, i),
-                        Tab::Visualization => self.visualization(ui, i),
-                        Tab::Activity => self.activity(ui, i),
-                        Tab::Maintenance => self.maintenance(ui),
-                        Tab::Collections => self.collections.ui(ui, &self.databases),
-                        Tab::Tools => self.tools.ui(ui, &self.databases, i),
-                        Tab::Data => {}
-                    });
-                }
-            } else {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(75.);
-                    ui.label(RichText::new("Injekt Admin").size(36.).color(BLUE).strong());
-                    ui.label("Explore and manage your embedded Injekt databases.");
-                    ui.add_space(22.);
-                    if ui.button("Open an existing .dat file").clicked() {
-                        self.open(false);
-                    }
-                    if ui.button("Create a new database").clicked() {
-                        self.open(true);
-                    }
-                });
             }
-        });
-        self.editor_window(ctx);
+            let mut blobs = injekt2::local::BlobCollection::new();
+            let mut missing = 0;
+            for n in members {
+                if let Some(b) = self
+                    .collections
+                    .items
+                    .iter()
+                    .find(|d| &d.name == n)
+                    .and_then(|d| collections::resolve(d, &self.databases).ok())
+                {
+                    blobs.push(b)
+                } else {
+                    missing += 1;
+                }
+            }
+            groups = groups.child(g.child(muted(format!(
+                "{} resolved collections · {missing} unavailable",
+                blobs.len()
+            ))));
+        }
+        out = out.child(groups);
+        let Some(i) = self.collections.active else {
+            return out.child(muted("Create a collection to add sources."));
+        };
+        let Some(def) = self.collections.items.get(i) else {
+            return out;
+        };
+        out = out
+            .child(
+                row()
+                    .child(heading(def.name.clone()))
+                    .child(muted(format!("Category: {}", def.category)))
+                    .child(div().w(px(160.)).child(Input::new(&self.category_edit)))
+                    .child(btn(
+                        "update-category",
+                        "Update category",
+                        false,
+                        cx,
+                        move |a, w, c| {
+                            let value = Self::text(&a.category_edit, c);
+                            a.collections.items[i].category = value;
+                            Self::set(&a.category_edit, String::new(), w, c);
+                        },
+                    ))
+                    .child(btn(
+                        "remove-collection",
+                        "Remove collection",
+                        false,
+                        cx,
+                        move |a, _, _| {
+                            let old = a.collections.items.remove(i);
+                            for (_, m) in &mut a.collections.groups {
+                                m.retain(|n| n != &old.name);
+                            }
+                            a.collections.active = None;
+                        },
+                    )),
+            )
+            .child(heading("Source slices"));
+        let mut choices = row();
+        for (j, d) in self.databases.iter().enumerate() {
+            let src = Source {
+                path: d.path.clone(),
+                range: None,
+            };
+            choices = choices.child(
+                div()
+                    .id(("drag-db", j))
+                    .cursor_move()
+                    .on_drag(DragSource(src), |s: &DragSource, _, _, cx| {
+                        cx.new(|_| s.clone())
+                    })
+                    .child(btn(
+                        ("source", j),
+                        d.name(),
+                        self.source == j,
+                        cx,
+                        move |a, _, _| a.source = j,
+                    )),
+            );
+        }
+        out = out.child(choices);
+        out = out.child(
+            row()
+                .child(div().w(px(250.)).child(Input::new(&self.range)))
+                .child(btn(
+                    "add-source",
+                    "Add source slice",
+                    false,
+                    cx,
+                    move |a, _, c| {
+                        let Some(d) = a.databases.get(a.source) else {
+                            return;
+                        };
+                        let r = Self::text(&a.range, c);
+                        let range = match parse_range(&r, d.pairs().len()) {
+                            Ok(r) => r,
+                            Err(e) => {
+                                a.status(e, false);
+                                return;
+                            }
+                        };
+                        a.collections.items[i].sources.push(Source {
+                            path: d.path.clone(),
+                            range,
+                        });
+                    },
+                )),
+        );
+        if let Some(d) = self.databases.get(self.source) {
+            if let Ok(range) = parse_range(&Self::text(&self.range, cx), d.pairs().len()) {
+                out = out.child(
+                    div()
+                        .id("drag-range")
+                        .p_2()
+                        .bg(rgb(PANEL))
+                        .cursor_move()
+                        .child("Drag selected source / range")
+                        .on_drag(
+                            DragSource(Source {
+                                path: d.path.clone(),
+                                range,
+                            }),
+                            |s: &DragSource, _, _, cx| cx.new(|_| s.clone()),
+                        ),
+                );
+            }
+        }
+        out = out.child(
+            div()
+                .id("drop-source")
+                .p_3()
+                .border_1()
+                .border_color(rgb(BLUE))
+                .child("Drop database or range here")
+                .on_drop(cx.listener(move |a, s: &DragSource, _, cx| {
+                    if let Some(d) = a.collections.items.get_mut(i) {
+                        d.sources.push(s.0.clone());
+                    }
+                    cx.notify();
+                })),
+        );
+        for (j, s) in def.sources.iter().enumerate() {
+            let name = s.path.file_name().unwrap_or_default().to_string_lossy();
+            let len = def.sources.len();
+            let mut r = row().child(format!(
+                "{}. {} ({})",
+                j + 1,
+                name,
+                s.range
+                    .map(|(a, b)| format!("rows {}–{b}", a + 1))
+                    .unwrap_or("all rows".into())
+            ));
+            if j > 0 {
+                r = r.child(btn(("up", j), "Up", false, cx, move |a, _, _| {
+                    a.collections.items[i].sources.swap(j, j - 1)
+                }));
+            }
+            if j + 1 < len {
+                r = r.child(btn(("down", j), "Down", false, cx, move |a, _, _| {
+                    a.collections.items[i].sources.swap(j, j + 1)
+                }));
+            }
+            out = out.child(r.child(btn(
+                ("remove-source", j),
+                "Remove",
+                false,
+                cx,
+                move |a, _, _| {
+                    a.collections.items[i].sources.remove(j);
+                },
+            )));
+        }
+        out=out.child(panel().child(heading("Dependency explorer")).children(def.sources.iter().enumerate().map(|(j,s)|muted(format!("{} → {} {:?}",j+1,s.path.display(),s.range)))).child(btn("copy-code","Copy equivalent Rust code",false,cx,move|a,_,c|{let def=&a.collections.items[i];let mut code=String::from("use injekt2::{local::Blob, shard::Instance};\nfn main() -> Result<(), Box<dyn std::error::Error>> {\n");for(j,s)in def.sources.iter().enumerate(){code.push_str(&format!("    let mut db{j} = Instance::init({:?})?;\n    db{j}.read_data()?;\n",s.path.to_string_lossy()));}code.push_str(&format!("    let mut blob = Blob::new({:?}, {:?});\n",def.category,def.name));for(j,s)in def.sources.iter().enumerate(){let expr=match s.range{Some((a,b))=>format!("db{j}.get_file_content().get({a}..{b}).ok_or(\"range unavailable\")?"),None=>format!("db{j}.get_file_content()")};code.push_str(&format!("    blob.append_content({expr});\n"));}code.push_str("    println!(\"{} pairs\", blob.iter_pairs().count());\n    Ok(())\n}\n");c.write_to_clipboard(ClipboardItem::new_string(code));a.status("Rust code copied",true);})));
+        out = out.child(heading("Collection preview")).child(
+            row()
+                .child(div().w(px(250.)).child(Input::new(&self.lookup)))
+                .child(btn(
+                    "collection-values",
+                    if self.show_collection_values {
+                        "Hide values"
+                    } else {
+                        "Show values"
+                    },
+                    self.show_collection_values,
+                    cx,
+                    |a, _, _| a.show_collection_values = !a.show_collection_values,
+                )),
+        );
+        match collections::resolve(def, &self.databases) {
+            Err(e) => out.child(div().text_color(rgb(0xff8585)).child(e)),
+            Ok(blob) => {
+                let q = Self::text(&self.lookup, cx);
+                out = out.child(muted(format!(
+                    "{} ordered slices · {} key-value pairs",
+                    blob.get_content().len(),
+                    blob.iter_pairs().count()
+                )));
+                if !q.is_empty() {
+                    out = out.child(muted(
+                        blob.search_content(&q)
+                            .map(|s| format!("First matching slice: {} pairs", s.len()))
+                            .unwrap_or("No matching slice".into()),
+                    ));
+                }
+                for (j, s) in blob.get_content().iter().enumerate() {
+                    out = out.child(
+                        panel()
+                            .child(heading(format!(
+                                "Slice {} · {} · {} pairs",
+                                j + 1,
+                                s.first().map(|p| p.0.as_str()).unwrap_or("(empty)"),
+                                s.len()
+                            )))
+                            .children(s.iter().take(100).map(|(k, v)| {
+                                row().child(div().w(px(180.)).child(short(k, 40))).child(
+                                    if self.show_collection_values {
+                                        short(v, 100)
+                                    } else {
+                                        bytes(v.len() as u64)
+                                    },
+                                )
+                            }))
+                            .when(s.len() > 100, |d| {
+                                d.child(muted("Preview limited to 100 pairs."))
+                            }),
+                    );
+                }
+                out
+            }
+        }
+    }
+    fn admin_ui(&self, i: usize, cx: &mut Context<Self>) -> Div {
+        let mut out = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(heading("Administration tools"))
+            .child(row().children(MODES.iter().enumerate().map(|(j, m)| {
+                btn(("mode", j), *m, self.mode == j, cx, move |a, _, _| {
+                    a.mode = j
+                })
+            })));
+        if self.busy {
+            return out
+                .child("Background operation running…")
+                .child(muted(self.output.clone()));
+        }
+        out=match self.mode{
+   0=>out.child(muted("Create a logical native snapshot or exchange data. Existing destinations are never overwritten."))
+    .child(btn("backup","Backup / export…",false,cx,|a,_,c|{if let(Some(i),Some(dest))=(a.active,rfd::FileDialog::new().add_filter("Injekt / JSON / CSV / TXT",&["dat","json","csv","txt"]).set_file_name("backup.dat").save_file()){let p=a.databases[i].path.clone();let s=a.databases[i].settings.clone();a.job(c,"Export",false,move||{if dest.extension().is_some_and(|e|e.eq_ignore_ascii_case("dat")){return engine::backup(&p,&dest,&s);}let rows=engine::read_pairs(&p,&s)?;tools::write_file(&dest,&rows)?;Ok(format!("{} entries exported",rows.len()))});}}))
+    .child(btn("restore","Restore into NEW database…",false,cx,|a,_,c|{if let Some(src)=rfd::FileDialog::new().add_filter("Backup",&["dat","json","csv","txt"]).pick_file(){if let Some(dest)=rfd::FileDialog::new().add_filter("Injekt database",&["dat"]).set_file_name("restored.dat").save_file(){let s=a.active.map(|i|a.databases[i].settings.clone()).unwrap_or_default();a.job(c,"Restore",false,move||{if src.extension().is_some_and(|e|e.eq_ignore_ascii_case("dat")){return engine::restore(&src,&dest,&s);}let rows=tools::read_file(&src)?;tools::snapshot(&dest,&rows)?;Ok(format!("{} entries restored; open the new file",rows.len()))});}}}))
+    .child(btn("import","Import into transaction draft…",false,cx,|a,_,_|{if let(Some(i),Some(p))=(a.active,rfd::FileDialog::new().add_filter("Import",&["dat","json","csv","txt"]).pick_file()){match tools::read_file(&p){Ok(r)=>{a.base=Some((a.databases[i].path.clone(),a.databases[i].pairs().to_vec()));a.draft=r;a.mode=2;a.output="Replacement draft imported; inspect before committing.".into();},Err(e)=>a.output=e}}})).child(muted("TXT uses JSON Lines pairs; CSV uses key,value headers.")),
+   1=>{let mut choices=row();for(j,x)in self.databases.iter().enumerate(){choices=choices.child(btn(("compare",j),x.name(),self.other==j,cx,move|a,_,_|a.other=j));}out.child(choices).child(btn("compare-now","Compare committed snapshots",false,cx,|a,_,c|{let(Some(i),Some(other))=(a.active,a.databases.get(a.other))else{return};let p=a.databases[i].path.clone();let q=other.path.clone();a.job(c,"Compare",false,move||compare(&p,&q));}))},
+   2=>{let mut section=out.child(muted("Stage changes against an exact snapshot; conflicts are rejected."))
+    .child(btn("draft-reset","Start / reset transaction from current view",false,cx,|a,_,_|{if let Some(i)=a.active{let d=&a.databases[i];a.base=Some((d.path.clone(),d.pairs().to_vec()));a.draft=d.pairs().to_vec();a.output="Draft created".into();}}))
+    .child(muted("SET key<TAB>value | RENAME old<TAB>new | DELETE key | DELETE_PREFIX prefix | GET key | FIND substring"))
+    .child(div().h(px(150.)).child(Input::new(&self.script)))
+    .child(row().child(btn("stage","Stage commands",false,cx,|a,_,c|{if a.base.is_none(){a.output="Start a draft first".into();return;}let mut next=a.draft.clone();match tools::apply_commands(&mut next,&Self::text(&a.script,c)){Ok(s)=>{a.draft=next;a.output=format!("Staged only.\n{s}");},Err(e)=>a.output=e}}))
+    .child(btn("discard","Discard draft",false,cx,|a,_,_|{a.base=None;a.draft.clear();}))
+    .child(btn("commit","Commit staged transaction",true,cx,|a,_,_|a.commit()))
+    .child(btn("undo","Undo commit",false,cx,|a,_,_|a.history(false)))
+    .child(btn("redo","Redo commit",false,cx,|a,_,_|a.history(true))));
+    if let Some((p,b))=&self.base{section=section.child(muted(format!("{}: {} original / {} staged entries",p.display(),b.len(),self.draft.len())));let before:BTreeMap<_,_>=b.iter().map(|p|(&p.0,&p.1)).collect();let after:BTreeMap<_,_>=self.draft.iter().map(|p|(&p.0,&p.1)).collect();let changes:Vec<_>=after.iter().filter(|(k,v)|before.get(*k)!=Some(*v)).map(|(k,_)|format!("+ / ~ {k}")).chain(before.keys().filter(|k|!after.contains_key(*k)).map(|k|format!("- {k}"))).collect();section=section.child(muted(format!("{} changed keys",changes.len()))).children(changes.into_iter().take(100).map(muted));}section},
+   3=>out.child(self.integrity_ui(i,cx)),
+   5=>out.child(self.engine_ui(i,cx)),
+   _=>out.child(btn("time-open","Time cold open",false,cx,|a,_,c|{if let Some(i)=a.active{let p=a.databases[i].path.clone();a.job(c,"Cold open",false,move||{let x=db::open(&p,false)?;Ok(format!("{} entries",x.get_file_content().len()))});}})).child(row().child(div().w(px(200.)).child(Input::new(&self.bench))).child(btn("benchmark","Run isolated benchmark",false,cx,|a,_,c|{let n=Self::text(&a.bench,c).parse::<usize>().unwrap_or(1000).clamp(100,10000);a.job(c,"Benchmark",false,move||benchmark(n));})))
+  };
+        if self.mode == 4 {
+            out = out.children(
+                self.measurements
+                    .iter()
+                    .rev()
+                    .take(10)
+                    .map(|(name, ms)| muted(format!("{name}: {ms:.2} ms"))),
+            );
+        }
+        out.child(
+            panel()
+                .child(heading("Operation output"))
+                .children(self.output.lines().map(|s| div().child(s.to_owned()))),
+        )
+        .child(muted(
+            "Only local Injekt databases. No SQL or remote server operations.",
+        ))
+    }
+    fn commit(&mut self) {
+        if !self.writable() {
+            return;
+        }
+        let Some((p, b)) = &self.base else {
+            self.output = "No draft".into();
+            return;
+        };
+        if self
+            .active
+            .and_then(|i| self.databases.get(i))
+            .is_none_or(|d| &d.path != p)
+        {
+            self.output = "Select the draft database".into();
+            return;
+        }
+        match tools::checked_replace(p, b, &self.draft) {
+            Ok(()) => {
+                self.undo.push(Revision {
+                    path: p.clone(),
+                    before: b.clone(),
+                    after: self.draft.clone(),
+                });
+                if self.undo.len() > 20 {
+                    self.undo.remove(0);
+                }
+                self.redo.clear();
+                self.base = None;
+                self.draft.clear();
+                self.refresh_all();
+                self.output = "Committed atomically".into();
+            }
+            Err(e) => self.output = e,
+        }
+    }
+    fn history(&mut self, redo: bool) {
+        if !self.writable() {
+            return;
+        }
+        let source = if redo { &mut self.redo } else { &mut self.undo };
+        let Some(r) = source.last() else {
+            return;
+        };
+        if self
+            .active
+            .and_then(|i| self.databases.get(i))
+            .is_none_or(|d| d.path != r.path)
+        {
+            self.output = "Select the revision database".into();
+            return;
+        }
+        let (from, to) = if redo {
+            (&r.before, &r.after)
+        } else {
+            (&r.after, &r.before)
+        };
+        match tools::checked_replace(&r.path, from, to) {
+            Ok(()) => {
+                let r = source.pop().unwrap();
+                if redo {
+                    self.undo.push(r)
+                } else {
+                    self.redo.push(r)
+                }
+                self.refresh_all();
+                self.output = if redo {
+                    "Redo committed".into()
+                } else {
+                    "Undo committed".into()
+                };
+            }
+            Err(e) => self.output = e,
+        }
     }
 }
-fn main() -> eframe::Result<()> {
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1200., 780.])
-            .with_min_inner_size([780., 520.]),
-        ..Default::default()
-    };
-    eframe::run_native(
-        "Injekt Admin",
-        options,
-        Box::new(|cc| {
-            let mut v = egui::Visuals::dark();
-            v.panel_fill = BG;
-            v.window_fill = PANEL;
-            v.selection.bg_fill = Color32::from_rgb(37, 76, 115);
-            v.widgets.inactive.bg_fill = PANEL;
-            cc.egui_ctx.set_visuals(v);
-            Ok(Box::new(App::default()))
-        }),
-    )
+fn parse_range(s: &str, len: usize) -> Result<Option<(usize, usize)>, String> {
+    let s = s.trim();
+    if s.is_empty() {
+        return Ok(None);
+    }
+    let (a, b) = s.split_once('-').ok_or("Use first-last, e.g. 1-20")?;
+    let a = a.trim().parse::<usize>().map_err(|_| "Invalid first row")?;
+    let b = b.trim().parse::<usize>().map_err(|_| "Invalid last row")?;
+    if a == 0 || b < a || b > len {
+        return Err("Range outside database".into());
+    }
+    Ok(Some((a - 1, b)))
 }
+fn compare(a: &Path, b: &Path) -> Result<String, String> {
+    let a = db::open(a, false)?;
+    let b = db::open(b, false)?;
+    let am: BTreeMap<_, _> = a.get_file_content().iter().map(|p| (&p.0, &p.1)).collect();
+    let bm: BTreeMap<_, _> = b.get_file_content().iter().map(|p| (&p.0, &p.1)).collect();
+    if am.len() != a.get_file_content().len() || bm.len() != b.get_file_content().len() {
+        return Err("Duplicate keys prevent unique-key comparison".into());
+    }
+    let (mut added, mut removed, mut changed) = (0, 0, 0);
+    let mut lines = vec![];
+    for (k, v) in &bm {
+        match am.get(k) {
+            None => {
+                added += 1;
+                if lines.len() < 500 {
+                    lines.push(format!("+ {k}"));
+                }
+            }
+            Some(old) if old != v => {
+                changed += 1;
+                if lines.len() < 500 {
+                    lines.push(format!("~ {k}"));
+                }
+            }
+            _ => {}
+        }
+    }
+    for k in am.keys() {
+        if !bm.contains_key(k) {
+            removed += 1;
+            if lines.len() < 500 {
+                lines.push(format!("- {k}"));
+            }
+        }
+    }
+    Ok(format!(
+        "Added {added}, removed {removed}, changed {changed}\n{}",
+        lines.join("\n")
+    ))
+}
+fn benchmark(n: usize) -> Result<String, String> {
+    let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let p = tmp.path().join("benchmark.dat");
+    let mut x = db::open(&p, true)?;
+    let t = Instant::now();
+    x.transaction(|r| {
+        r.extend((0..n).map(|i| (format!("key{i}"), "sample value".into())));
+        Ok(())
+    })
+    .map_err(|e| e.to_string())?;
+    let write = t.elapsed();
+    let t = Instant::now();
+    let mut y = db::open(&p, false)?;
+    let read = t.elapsed();
+    let t = Instant::now();
+    y.set_key_value("key0".into(), "updated".into());
+    y.update_pair().map_err(|e| e.to_string())?;
+    let update = t.elapsed();
+    let t = Instant::now();
+    y.write_all().map_err(|e| e.to_string())?;
+    let compact = t.elapsed();
+    Ok(format!(
+        "{n} entries | batch write {:.2} ms ({:.0}/s) | cold open {:.2} ms | update {:.2} ms | checkpoint {:.2} ms | file {}. RSS not measured.",
+        write.as_secs_f64() * 1000.,
+        n as f64 / write.as_secs_f64().max(1e-9),
+        read.as_secs_f64() * 1000.,
+        update.as_secs_f64() * 1000.,
+        compact.as_secs_f64() * 1000.,
+        bytes(std::fs::metadata(p).map_err(|e| e.to_string())?.len())
+    ))
+}
+impl Render for Admin {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut menu = row()
+            .bg(rgb(PANEL))
+            .p_2()
+            .child(
+                div()
+                    .text_color(rgb(BLUE))
+                    .font_weight(FontWeight::BOLD)
+                    .child("INJEKT ADMIN"),
+            )
+            .child(btn("file-menu", "File", self.menu == 1, cx, |a, _, _| {
+                a.menu = if a.menu == 1 { 0 } else { 1 }
+            }))
+            .child(btn("tools-menu", "Tools", self.menu == 2, cx, |a, _, _| {
+                a.menu = if a.menu == 2 { 0 } else { 2 }
+            }))
+            .child(btn("help-menu", "Help", self.menu == 3, cx, |a, _, _| {
+                a.menu = if a.menu == 3 { 0 } else { 3 }
+            }));
+        menu = match self.menu {
+            1 => menu
+                .child(btn(
+                    "menu-create",
+                    "New database...",
+                    false,
+                    cx,
+                    |a, _, _| {
+                        a.open(true);
+                        a.menu = 0;
+                    },
+                ))
+                .child(btn(
+                    "menu-open",
+                    "Open database...",
+                    false,
+                    cx,
+                    |a, _, _| {
+                        a.open(false);
+                        a.menu = 0;
+                    },
+                ))
+                .child(btn("menu-close", "Close database", false, cx, |a, _, _| {
+                    a.close();
+                    a.menu = 0;
+                }))
+                .child(btn(
+                    "save-workspace",
+                    "Save workspace as…",
+                    false,
+                    cx,
+                    |a, _, _| {
+                        a.save_workspace();
+                        a.menu = 0;
+                    },
+                ))
+                .child(btn(
+                    "open-workspace",
+                    "Open workspace…",
+                    false,
+                    cx,
+                    |a, _, _| {
+                        a.load_workspace();
+                        a.menu = 0;
+                    },
+                )),
+            2 => menu
+                .child(btn("menu-refresh", "Refresh", false, cx, |a, _, _| {
+                    a.refresh();
+                    a.menu = 0;
+                }))
+                .child(btn("tools-maint", "Maintenance", false, cx, |a, _, _| {
+                    a.tab = 5;
+                    a.menu = 0;
+                }))
+                .child(btn(
+                    "tools-admin",
+                    "Administration",
+                    false,
+                    cx,
+                    |a, _, _| {
+                        a.tab = 7;
+                        a.menu = 0;
+                    },
+                )),
+            3 => menu.child(muted("Injekt Admin 0.3.0 · GPUI · Injekt2 1.0.0")),
+            _ => menu,
+        };
+        let toolbar = row()
+            .p_2()
+            .border_b_1()
+            .border_color(rgb(BORDER))
+            .child(btn("create", "+ Create", false, cx, |a, _, _| a.open(true)))
+            .child(btn("open", "Open…", false, cx, |a, _, _| a.open(false)))
+            .child(btn("refresh", "Refresh", false, cx, |a, _, _| a.refresh()))
+            .child(btn("close", "Close", false, cx, |a, _, _| a.close()))
+            .child(btn(
+                "monitor",
+                if self.monitor {
+                    "[x] Auto-refresh (2s)"
+                } else {
+                    "[ ] Auto-refresh (2s)"
+                },
+                self.monitor,
+                cx,
+                |a, _, _| a.monitor = !a.monitor,
+            ));
+        let toolbar = toolbar.child(btn(
+            "open-read-only",
+            "Open read-only...",
+            false,
+            cx,
+            |a, _, _| a.open_mode(false, true),
+        ));
+        let mut sidebar = div()
+            .id("sidebar")
+            .w(px(self.sidebar_width))
+            .h_full()
+            .flex_shrink_0()
+            .bg(rgb(PANEL))
+            .border_r_1()
+            .border_color(rgb(BORDER))
+            .p_2()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .overflow_y_scroll()
+            .child(muted("OBJECT EXPLORER"))
+            .child(
+                row()
+                    .child(btn("side-new", "+ New", false, cx, |a, _, _| a.open(true)))
+                    .child(btn("side-open", "Open", false, cx, |a, _, _| a.open(false))),
+            )
+            .child(muted("LOCAL DATABASES"));
+        for (i, d) in self.databases.iter().enumerate() {
+            sidebar = sidebar.child(btn(
+                ("db", i),
+                format!("▣ {}", d.name()),
+                self.active == Some(i),
+                cx,
+                move |a, w, c| {
+                    Self::set(&a.filter, String::new(), w, c);
+                    a.select(i);
+                    a.tab = 0;
+                },
+            ));
+            if self.active == Some(i) {
+                for (j, t) in TABS.iter().enumerate() {
+                    sidebar = sidebar.child(div().pl_3().child(btn(
+                        ("side-tab", j),
+                        format!("› {t}"),
+                        self.tab == j,
+                        cx,
+                        move |a, _, _| a.tab = j,
+                    )));
+                }
+            }
+        }
+        let main = if let Some(i) = self.active {
+            let tabs = row().border_b_1().border_color(rgb(BORDER)).p_2().children(
+                TABS.iter()
+                    .enumerate()
+                    .map(|(j, t)| btn(("tab", j), *t, self.tab == j, cx, move |a, _, _| a.tab = j)),
+            );
+            let content = match self.tab {
+                0 => self.dashboard(i),
+                1 => self.data(i, cx),
+                2 => self.properties(i),
+                3 => self.visual(i, window, cx),
+                4 => div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(heading("Session activity"))
+                    .child(muted(
+                        "Operations performed by this application; not a persistent audit log.",
+                    ))
+                    .children(self.databases[i].events.iter().rev().map(event_row)),
+                5 => self.maintenance(cx),
+                6 => self.collections_ui(cx),
+                _ => self.admin_ui(i, cx),
+            };
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .child(tabs)
+                .child(
+                    div()
+                        .id("workspace")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .p_3()
+                        .child(content),
+                )
+        } else {
+            div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .child(
+                    div()
+                        .text_3xl()
+                        .text_color(rgb(BLUE))
+                        .font_weight(FontWeight::BOLD)
+                        .child("Injekt Admin"),
+                )
+                .child("Explore and manage your embedded Injekt databases.")
+                .child(btn(
+                    "welcome-open",
+                    "Open an existing .dat file",
+                    false,
+                    cx,
+                    |a, _, _| a.open(false),
+                ))
+                .child(btn(
+                    "welcome-create",
+                    "Create a new database",
+                    false,
+                    cx,
+                    |a, _, _| a.open(true),
+                ))
+        };
+        div()
+            .size_full()
+            .bg(rgb(BG))
+            .text_color(rgb(FG))
+            .text_sm()
+            .flex()
+            .flex_col()
+            .child(menu)
+            .child(toolbar)
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(sidebar)
+                    .child(
+                        div()
+                            .id("sidebar-resize")
+                            .w(px(4.))
+                            .h_full()
+                            .bg(rgb(BORDER))
+                            .cursor_col_resize()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|a, _, _, c| {
+                                    a.resizing = true;
+                                    c.notify();
+                                }),
+                            ),
+                    )
+                    .child(main),
+            )
+            .on_mouse_move(cx.listener(|a, e: &MouseMoveEvent, _, c| {
+                if a.resizing {
+                    a.sidebar_width = f32::from(e.position.x).clamp(165., 450.);
+                    c.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|a, _, _, c| {
+                    a.resizing = false;
+                    c.notify();
+                }),
+            )
+            .child(
+                row()
+                    .bg(rgb(PANEL))
+                    .p_2()
+                    .border_t_1()
+                    .border_color(rgb(BORDER))
+                    .child(
+                        div()
+                            .text_color(rgb(if self.ok { 0x5bbc97 } else { 0xff8585 }))
+                            .child(if self.ok { "●" } else { "!" }),
+                    )
+                    .child(self.status.clone()),
+            )
+    }
+}
+fn main() {
+    Application::new().run(|cx: &mut App| {
+        gpui_component::init(cx);
+        Theme::change(ThemeMode::Dark, None, cx);
+        let bounds = Bounds::centered(None, size(px(1200.), px(780.)), cx);
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Injekt Admin".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            |w, cx| {
+                let view = cx.new(|c| {
+                    let a = Admin::new(w, c);
+                    c.spawn(async move |this, cx| {
+                        loop {
+                            cx.background_executor().timer(Duration::from_secs(2)).await;
+                            if this
+                                .update(cx, |a, cx| {
+                                    if a.monitor {
+                                        a.tick();
+                                        cx.notify();
+                                    }
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    })
+                    .detach();
+                    a
+                });
+                cx.new(|cx| Root::new(view, w, cx))
+            },
+        )
+        .expect("Open Injekt Admin");
+        cx.activate(true);
+    });
+}
+#[cfg(test)]
+mod migration_tests {
+    use super::parse_range;
+    #[test]
+    fn ranges() {
+        assert_eq!(parse_range("1-3", 3).unwrap(), Some((0, 3)));
+        assert!(parse_range("0-2", 3).is_err());
+        assert!(parse_range("1-4", 3).is_err());
+        assert_eq!(parse_range("", 3).unwrap(), None);
+    }
+}
+
+#[cfg(test)]
+mod parity_tests;
+
+#[cfg(test)]
+mod engine_tests;
