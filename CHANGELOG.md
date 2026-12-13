@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.0 — 2026-12-13
+
+- Upgrade to Injekt2 1.1.0. All cached editor transactions and undo/redo use the configured engine, retaining conflict checks, read-only enforcement, resource limits and lock timeouts.
+- Native INJ3 typed-file creation, copy migration, inspection, raw binary write/export and backup tools. INJ2 remains unchanged.
+- Add configured editor limit/timeout tests, typed inspection tests and GPUI simulated interaction coverage of all eight tabs, insert/commit, read-only rejection and settings loading. All 17 tests pass. Native dialogs and drag/drop remain separate verification work.
+
 ## 0.3.0 — 2026-12-13
 
 - Upgrade to Injekt2 1.0.0; preserve the existing pgAdmin-inspired layout and tools in the native GPUI implementation.

@@ -3,6 +3,7 @@ mod collections;
 mod db;
 mod engine;
 mod tools;
+mod typed_ui;
 mod v1_ui;
 use collections::{Collections, Definition, Source};
 use db::Pair;
@@ -11,7 +12,7 @@ use gpui_component::{
     Root, Theme, ThemeMode,
     input::{Input, InputState},
 };
-use injekt2::shard::Instance;
+
 use std::{
     collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
@@ -50,7 +51,7 @@ struct Event {
 }
 struct Database {
     path: PathBuf,
-    instance: Option<Instance>,
+    instance: Option<db::Cached>,
     readonly_rows: Vec<Pair>,
     events: Vec<Event>,
     settings: engine::Settings,
@@ -63,7 +64,7 @@ impl Database {
             }
             (None, engine::read_pairs(&path, &settings)?)
         } else {
-            (Some(db::open(&path, create)?), vec![])
+            (Some(db::open_with(&path, create, &settings)?), vec![])
         };
         Ok(Self {
             path,
@@ -87,11 +88,8 @@ impl Database {
             self.instance = None;
             self.readonly_rows = rows;
         } else {
-            next.open(&self.path, true)?;
-            if self.instance.is_none() {
-                self.instance = Some(db::open(&self.path, false)?);
-                self.readonly_rows.clear();
-            }
+            self.instance = Some(db::open_with(&self.path, false, &next)?);
+            self.readonly_rows.clear();
         }
         self.settings = next;
         Ok(())
@@ -106,7 +104,7 @@ impl Database {
     fn pairs(&self) -> &[Pair] {
         self.instance
             .as_ref()
-            .map(Instance::get_file_content)
+            .map(db::Cached::get_file_content)
             .unwrap_or(&self.readonly_rows)
     }
     fn size(&self) -> u64 {
@@ -175,8 +173,10 @@ fn btn(
     cx: &mut Context<Admin>,
     f: impl Fn(&mut Admin, &mut Window, &mut Context<Admin>) + 'static,
 ) -> Stateful<Div> {
+    let label: SharedString = label.into();
     div()
         .id(id)
+        .debug_selector(|| label.to_string())
         .cursor_pointer()
         .px_2()
         .py_1()
@@ -185,7 +185,7 @@ fn btn(
         .border_color(rgb(BORDER))
         .bg(rgb(if active { 0x254c73 } else { PANEL }))
         .hover(|d| d.bg(rgb(0x33465a)))
-        .child(label.into())
+        .child(label)
         .on_click(cx.listener(move |a, _, w, c| {
             f(a, w, c);
             c.notify();
@@ -242,6 +242,7 @@ struct Admin {
     bench: Entity<InputState>,
     settings_json: Entity<InputState>,
     settings_target: Option<PathBuf>,
+    typed_path: Option<PathBuf>,
     query_start: Entity<InputState>,
     query_end: Entity<InputState>,
     binary_key: Entity<InputState>,
@@ -301,6 +302,7 @@ impl Admin {
             bench: mk("Entries (100-10000)", false),
             settings_json: mk("Load current settings before editing", true),
             settings_target: None,
+            typed_path: None,
             query_start: mk("Prefix / start / exact key", false),
             query_end: mk("Range end (exclusive)", false),
             binary_key: mk("Binary key", false),
@@ -665,7 +667,7 @@ impl Admin {
             )
             .child(heading("Database overview"))
             .child("Embedded local key-value storage")
-            .child(muted("Injekt2 1.0.0 · UTF-8 strings · durable snapshots"))
+            .child(muted("Injekt2 1.1.0 · UTF-8 strings · durable snapshots"))
             .child(heading("Recent activity"))
             .children(d.events.iter().rev().take(8).map(event_row))
     }
@@ -833,7 +835,7 @@ impl Admin {
         let pairs = [
             ("Name", d.name()),
             ("Path", d.path.display().to_string()),
-            ("Storage engine", "Injekt2 1.0.0".into()),
+            ("Storage engine", "Injekt2 1.1.0".into()),
             (
                 "Access",
                 if d.settings.read_only {
@@ -1029,9 +1031,11 @@ impl Admin {
                             .save_file()
                         {
                             let p = a.databases[i].path.clone();
+                            let s = a.databases[i].settings.clone();
                             a.job(c, "Legacy export", false, move || {
-                                let mut d = db::open(&p, false)?;
-                                d.export_legacy(dest).map_err(|e| e.to_string())?;
+                                s.open(&p, true)?
+                                    .export_legacy(dest)
+                                    .map_err(|e| e.to_string())?;
                                 Ok("Exported".into())
                             })
                         }
@@ -1411,9 +1415,9 @@ impl Admin {
         out=match self.mode{
    0=>out.child(muted("Create a logical native snapshot or exchange data. Existing destinations are never overwritten."))
     .child(btn("backup","Backup / export…",false,cx,|a,_,c|{if let(Some(i),Some(dest))=(a.active,rfd::FileDialog::new().add_filter("Injekt / JSON / CSV / TXT",&["dat","json","csv","txt"]).set_file_name("backup.dat").save_file()){let p=a.databases[i].path.clone();let s=a.databases[i].settings.clone();a.job(c,"Export",false,move||{if dest.extension().is_some_and(|e|e.eq_ignore_ascii_case("dat")){return engine::backup(&p,&dest,&s);}let rows=engine::read_pairs(&p,&s)?;tools::write_file(&dest,&rows)?;Ok(format!("{} entries exported",rows.len()))});}}))
-    .child(btn("restore","Restore into NEW database…",false,cx,|a,_,c|{if let Some(src)=rfd::FileDialog::new().add_filter("Backup",&["dat","json","csv","txt"]).pick_file(){if let Some(dest)=rfd::FileDialog::new().add_filter("Injekt database",&["dat"]).set_file_name("restored.dat").save_file(){let s=a.active.map(|i|a.databases[i].settings.clone()).unwrap_or_default();a.job(c,"Restore",false,move||{if src.extension().is_some_and(|e|e.eq_ignore_ascii_case("dat")){return engine::restore(&src,&dest,&s);}let rows=tools::read_file(&src)?;tools::snapshot(&dest,&rows)?;Ok(format!("{} entries restored; open the new file",rows.len()))});}}}))
-    .child(btn("import","Import into transaction draft…",false,cx,|a,_,_|{if let(Some(i),Some(p))=(a.active,rfd::FileDialog::new().add_filter("Import",&["dat","json","csv","txt"]).pick_file()){match tools::read_file(&p){Ok(r)=>{a.base=Some((a.databases[i].path.clone(),a.databases[i].pairs().to_vec()));a.draft=r;a.mode=2;a.output="Replacement draft imported; inspect before committing.".into();},Err(e)=>a.output=e}}})).child(muted("TXT uses JSON Lines pairs; CSV uses key,value headers.")),
-   1=>{let mut choices=row();for(j,x)in self.databases.iter().enumerate(){choices=choices.child(btn(("compare",j),x.name(),self.other==j,cx,move|a,_,_|a.other=j));}out.child(choices).child(btn("compare-now","Compare committed snapshots",false,cx,|a,_,c|{let(Some(i),Some(other))=(a.active,a.databases.get(a.other))else{return};let p=a.databases[i].path.clone();let q=other.path.clone();a.job(c,"Compare",false,move||compare(&p,&q));}))},
+    .child(btn("restore","Restore into NEW database…",false,cx,|a,_,c|{if let Some(src)=rfd::FileDialog::new().add_filter("Backup",&["dat","json","csv","txt"]).pick_file(){if let Some(dest)=rfd::FileDialog::new().add_filter("Injekt database",&["dat"]).set_file_name("restored.dat").save_file(){let s=a.active.map(|i|a.databases[i].settings.clone()).unwrap_or_default();a.job(c,"Restore",false,move||{if src.extension().is_some_and(|e|e.eq_ignore_ascii_case("dat")){return engine::restore(&src,&dest,&s);}let rows=tools::read_file_with(&src,&s)?;tools::snapshot_with(&dest,&rows,&s)?;Ok(format!("{} entries restored; open the new file",rows.len()))});}}}))
+    .child(btn("import","Import into transaction draft…",false,cx,|a,_,_|{if let(Some(i),Some(p))=(a.active,rfd::FileDialog::new().add_filter("Import",&["dat","json","csv","txt"]).pick_file()){match tools::read_file_with(&p,&a.databases[i].settings){Ok(r)=>{a.base=Some((a.databases[i].path.clone(),a.databases[i].pairs().to_vec()));a.draft=r;a.mode=2;a.output="Replacement draft imported; inspect before committing.".into();},Err(e)=>a.output=e}}})).child(muted("TXT uses JSON Lines pairs; CSV uses key,value headers.")),
+   1=>{let mut choices=row();for(j,x)in self.databases.iter().enumerate(){choices=choices.child(btn(("compare",j),x.name(),self.other==j,cx,move|a,_,_|a.other=j));}out.child(choices).child(btn("compare-now","Compare committed snapshots",false,cx,|a,_,c|{let(Some(i),Some(other))=(a.active,a.databases.get(a.other))else{return};let p=a.databases[i].path.clone();let q=other.path.clone();let s=a.databases[i].settings.clone();let os=other.settings.clone();a.job(c,"Compare",false,move||compare_with(&p,&q,&s,&os));}))},
    2=>{let mut section=out.child(muted("Stage changes against an exact snapshot; conflicts are rejected."))
     .child(btn("draft-reset","Start / reset transaction from current view",false,cx,|a,_,_|{if let Some(i)=a.active{let d=&a.databases[i];a.base=Some((d.path.clone(),d.pairs().to_vec()));a.draft=d.pairs().to_vec();a.output="Draft created".into();}}))
     .child(muted("SET key<TAB>value | RENAME old<TAB>new | DELETE key | DELETE_PREFIX prefix | GET key | FIND substring"))
@@ -1426,7 +1430,7 @@ impl Admin {
     if let Some((p,b))=&self.base{section=section.child(muted(format!("{}: {} original / {} staged entries",p.display(),b.len(),self.draft.len())));let before:BTreeMap<_,_>=b.iter().map(|p|(&p.0,&p.1)).collect();let after:BTreeMap<_,_>=self.draft.iter().map(|p|(&p.0,&p.1)).collect();let changes:Vec<_>=after.iter().filter(|(k,v)|before.get(*k)!=Some(*v)).map(|(k,_)|format!("+ / ~ {k}")).chain(before.keys().filter(|k|!after.contains_key(*k)).map(|k|format!("- {k}"))).collect();section=section.child(muted(format!("{} changed keys",changes.len()))).children(changes.into_iter().take(100).map(muted));}section},
    3=>out.child(self.integrity_ui(i,cx)),
    5=>out.child(self.engine_ui(i,cx)),
-   _=>out.child(btn("time-open","Time cold open",false,cx,|a,_,c|{if let Some(i)=a.active{let p=a.databases[i].path.clone();a.job(c,"Cold open",false,move||{let x=db::open(&p,false)?;Ok(format!("{} entries",x.get_file_content().len()))});}})).child(row().child(div().w(px(200.)).child(Input::new(&self.bench))).child(btn("benchmark","Run isolated benchmark",false,cx,|a,_,c|{let n=Self::text(&a.bench,c).parse::<usize>().unwrap_or(1000).clamp(100,10000);a.job(c,"Benchmark",false,move||benchmark(n));})))
+   _=>out.child(btn("time-open","Time cold open",false,cx,|a,_,c|{if let Some(i)=a.active{let p=a.databases[i].path.clone();let s=a.databases[i].settings.clone();a.job(c,"Cold open",false,move||{let x=db::open_with(&p,false,&s)?;Ok(format!("{} entries",x.get_file_content().len()))});}})).child(row().child(div().w(px(200.)).child(Input::new(&self.bench))).child(btn("benchmark","Run isolated benchmark",false,cx,|a,_,c|{let n=Self::text(&a.bench,c).parse::<usize>().unwrap_or(1000).clamp(100,10000);a.job(c,"Benchmark",false,move||benchmark(n));})))
   };
         if self.mode == 4 {
             out = out.children(
@@ -1462,7 +1466,12 @@ impl Admin {
             self.output = "Select the draft database".into();
             return;
         }
-        match tools::checked_replace(p, b, &self.draft) {
+        match tools::checked_replace_with(
+            p,
+            b,
+            &self.draft,
+            &self.databases[self.active.unwrap()].settings,
+        ) {
             Ok(()) => {
                 self.undo.push(Revision {
                     path: p.clone(),
@@ -1502,7 +1511,12 @@ impl Admin {
         } else {
             (&r.after, &r.before)
         };
-        match tools::checked_replace(&r.path, from, to) {
+        match tools::checked_replace_with(
+            &r.path,
+            from,
+            to,
+            &self.databases[self.active.unwrap()].settings,
+        ) {
             Ok(()) => {
                 let r = source.pop().unwrap();
                 if redo {
@@ -1534,9 +1548,18 @@ fn parse_range(s: &str, len: usize) -> Result<Option<(usize, usize)>, String> {
     }
     Ok(Some((a - 1, b)))
 }
+#[cfg(test)]
 fn compare(a: &Path, b: &Path) -> Result<String, String> {
-    let a = db::open(a, false)?;
-    let b = db::open(b, false)?;
+    compare_with(a, b, &Default::default(), &Default::default())
+}
+fn compare_with(
+    a: &Path,
+    b: &Path,
+    sa: &engine::Settings,
+    sb: &engine::Settings,
+) -> Result<String, String> {
+    let a = db::open_with(a, false, sa)?;
+    let b = db::open_with(b, false, sb)?;
     let am: BTreeMap<_, _> = a.get_file_content().iter().map(|p| (&p.0, &p.1)).collect();
     let bm: BTreeMap<_, _> = b.get_file_content().iter().map(|p| (&p.0, &p.1)).collect();
     if am.len() != a.get_file_content().len() || bm.len() != b.get_file_content().len() {
@@ -1589,8 +1612,7 @@ fn benchmark(n: usize) -> Result<String, String> {
     let mut y = db::open(&p, false)?;
     let read = t.elapsed();
     let t = Instant::now();
-    y.set_key_value("key0".into(), "updated".into());
-    y.update_pair().map_err(|e| e.to_string())?;
+    y.put("key0", "updated")?;
     let update = t.elapsed();
     let t = Instant::now();
     y.write_all().map_err(|e| e.to_string())?;
@@ -1690,7 +1712,7 @@ impl Render for Admin {
                         a.menu = 0;
                     },
                 )),
-            3 => menu.child(muted("Injekt Admin 0.3.0 · GPUI · Injekt2 1.0.0")),
+            3 => menu.child(muted("Injekt Admin 0.4.0 · GPUI · Injekt2 1.1.0")),
             _ => menu,
         };
         let toolbar = row()
@@ -1954,3 +1976,6 @@ mod parity_tests;
 
 #[cfg(test)]
 mod engine_tests;
+
+#[cfg(test)]
+mod ui_tests;

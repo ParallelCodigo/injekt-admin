@@ -150,3 +150,72 @@ fn settings_json_roundtrip() {
     assert_eq!(round.options(false).limits.max_batch_edits, 4);
     assert!(Settings::parse(r#"{"read_onli":true}"#).is_err());
 }
+
+#[test]
+fn configured_cached_editor_limits_and_timeout() {
+    let t = tempfile::tempdir().unwrap();
+    let p = t.path().join("db.dat");
+    let s = Settings {
+        max_value_bytes: 3,
+        lock_timeout_ms: 15,
+        ..Default::default()
+    };
+    let mut d = Database::load(p.clone(), true, s.clone()).unwrap();
+    db::insert(d.instance.as_mut().unwrap(), "k", "old").unwrap();
+    let before = fs::read(&p).unwrap();
+    assert!(
+        db::change(
+            d.instance.as_mut().unwrap(),
+            &("k".into(), "old".into()),
+            Some("long")
+        )
+        .is_err()
+    );
+    assert_eq!(fs::read(&p).unwrap(), before);
+    let mut side = p.as_os_str().to_os_string();
+    side.push(".injekt-lock");
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(side)
+        .unwrap();
+    lock.lock().unwrap();
+    assert!(
+        db::change(
+            d.instance.as_mut().unwrap(),
+            &("k".into(), "old".into()),
+            Some("new")
+        )
+        .unwrap_err()
+        .contains("timeout")
+    );
+    assert!(d.refresh().is_err());
+    drop(lock);
+    db::change(
+        d.instance.as_mut().unwrap(),
+        &("k".into(), "old".into()),
+        Some("new"),
+    )
+    .unwrap();
+    assert_eq!(d.pairs(), &[("k".into(), "new".into())]);
+}
+#[test]
+fn typed_report_hides_values() {
+    use injekt2::database::{TypedDatabase, Value};
+    let t = tempfile::tempdir().unwrap();
+    let p = t.path().join("typed.inj3");
+    let s = Settings::default();
+    TypedDatabase::create_new(
+        &p,
+        s.options(false),
+        &vec![
+            ("a".into(), Value::Text("secret".into())),
+            ("b".into(), Value::Binary(vec![0, 255, 128])),
+        ],
+    )
+    .unwrap();
+    let r = crate::typed_ui::typed_report(&p, &s).unwrap();
+    assert!(r.contains("a | text | 6 bytes"));
+    assert!(r.contains("b | binary | 3 bytes"));
+    assert!(!r.contains("secret"));
+}

@@ -1,11 +1,11 @@
 # Injekt Admin
 
-Native GPUI desktop administration for the Injekt2 1.0.0 embedded key-value engine. The interface is inspired by pgAdmin but does not pretend that Injekt is a relational database.
+Native GPUI desktop administration for the Injekt2 1.1.0 embedded key-value engine. The interface is inspired by pgAdmin but does not pretend that Injekt is a relational database.
 
 ## Installation
 
 ```sh
-cargo install injekt-admin --version 0.3.0 --locked
+cargo install injekt-admin --version 0.4.0 --locked
 injekt-admin
 ```
 
@@ -63,15 +63,23 @@ workspace files retain access mode and engine settings; old workspaces still loa
 - Maintenance and Administration > Integrity / storage provide full integrity
   reports, confirmed tail repair, and native checkpoints.
 
-The original cached data editor, compare and transaction revision tools retain
-the Instance API and its exact conflict checks. Native settings and timeouts
-apply to the new engine operations, not all legacy operations. Read-only mode
+The cached data editor, comparison and transaction revisions use the configured Database API with exact conflict checks. Native limits and lock acquisition timeouts now cover these operations. Read-only mode
 applies to GUI writes, not other applications; coordinated access still requires
 the lock sidecar. The normal cached grid still loads live values in memory.
-Streaming queries avoid a separate full-value buffer. Binary is encoded text
-with roughly twice the raw size, not native typed binary storage. Engine
+Streaming queries avoid a separate full-value buffer. Legacy INJ2 binary values remain encoded text. Engine
 resource limits are logical sizes, not a hard RAM cap. Native batch operations
 do not enter the legacy transaction undo history.
+
+## Native typed storage (INJ3)
+
+Administration > Engine 1.0 includes separate native typed-file tools:
+create a new file, select and inspect it, store raw bytes, export raw bytes,
+and create a backup. Copy an existing text database into a new INJ3 file;
+the optional hex-decoding confirmation changes matching encoded values into
+binary. No automatic conversion or source overwrite occurs. The text grid,
+visualization and borrowed Blob collections still use the INJ2 string format.
+The typed file tool uses the active database's limits and read-only setting.
+INJ3 uses whole atomic snapshots and requires Injekt2 1.1 or later.
 
 ## Reliability and limitations
 

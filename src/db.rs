@@ -1,26 +1,65 @@
-use injekt2::shard::{Instance, TErrors};
+//! Cached GUI display with all I/O routed through configured Database operations.
+use crate::engine::Settings;
+use injekt2::{
+    database::{Database, Error},
+    shard::TErrors,
+};
 use std::path::Path;
 pub type Pair = (String, String);
-pub fn open(path: &Path, create: bool) -> Result<Instance, String> {
-    if create && path.exists() {
-        return Err("Destination already exists. Open it instead.".into());
-    }
-    if !create && !path.is_file() {
-        return Err("Database file does not exist.".into());
-    }
-    let path = path.to_str().ok_or("Path is not valid UTF-8")?;
-    let mut db = Instance::init(path).map_err(|e| e.to_string())?;
-    db.set_log(false);
-    refresh(&mut db)?;
-    Ok(db)
+pub struct Cached {
+    db: Database,
+    rows: Vec<Pair>,
 }
-pub fn refresh(db: &mut Instance) -> Result<(), String> {
-    match db.read_data() {
-        Ok(()) | Err(TErrors::ContentsEmpty) => Ok(()),
-        Err(e) => Err(e.to_string()),
+impl Cached {
+    pub fn get_file_content(&self) -> &[Pair] {
+        &self.rows
+    }
+    pub fn transaction<T>(
+        &mut self,
+        edit: impl FnOnce(&mut Vec<Pair>) -> Result<T, TErrors>,
+    ) -> Result<T, String> {
+        let mut next = None;
+        let value = self
+            .db
+            .transaction(|rows| {
+                let value = edit(rows).map_err(Error::from)?;
+                next = Some(rows.clone());
+                Ok(value)
+            })
+            .map_err(|e| e.to_string())?;
+        self.rows = next.expect("successful transaction has rows");
+        Ok(value)
+    }
+    pub fn write_all(&mut self) -> Result<(), String> {
+        self.db.checkpoint().map_err(|e| e.to_string())?;
+        refresh(self)
+    }
+    #[cfg(test)]
+    pub fn export_legacy(&self, path: impl AsRef<Path>) -> Result<(), String> {
+        self.db.export_legacy(path).map_err(|e| e.to_string())
+    }
+    pub fn put(&mut self, k: &str, v: &str) -> Result<(), String> {
+        self.db.put(k, v).map_err(|e| e.to_string())?;
+        refresh(self)
     }
 }
-pub fn insert(db: &mut Instance, key: &str, value: &str) -> Result<(), String> {
+pub fn open_with(path: &Path, create: bool, s: &Settings) -> Result<Cached, String> {
+    let db = if create {
+        Database::create_new(path, s.options(false), &[]).map_err(|e| e.to_string())?
+    } else {
+        s.open(path, false)?
+    };
+    let rows = db.entries().map_err(|e| e.to_string())?;
+    Ok(Cached { db, rows })
+}
+pub fn open(path: &Path, create: bool) -> Result<Cached, String> {
+    open_with(path, create, &Settings::default())
+}
+pub fn refresh(db: &mut Cached) -> Result<(), String> {
+    db.rows = db.db.entries().map_err(|e| e.to_string())?;
+    Ok(())
+}
+pub fn insert(db: &mut Cached, key: &str, value: &str) -> Result<(), String> {
     let key = key.trim().to_owned();
     let value = value.trim().to_owned();
     if key.is_empty() {
@@ -33,9 +72,8 @@ pub fn insert(db: &mut Instance, key: &str, value: &str) -> Result<(), String> {
         rows.push((key, value));
         Ok(())
     })
-    .map_err(|e| e.to_string())
 }
-pub fn change(db: &mut Instance, old: &Pair, value: Option<&str>) -> Result<(), String> {
+pub fn change(db: &mut Cached, old: &Pair, value: Option<&str>) -> Result<(), String> {
     db.transaction(|rows| {
         let mut matches = rows.iter().enumerate().filter(|(_, p)| p.0 == old.0);
         let (i, p) = matches.next().ok_or(TErrors::SnapshotConflict)?;
@@ -49,21 +87,14 @@ pub fn change(db: &mut Instance, old: &Pair, value: Option<&str>) -> Result<(), 
         }
         Ok(())
     })
-    .map_err(|e| e.to_string())
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
     fn edit_conflict_and_reopen() {
-        let p = std::env::temp_dir().join(format!(
-            "injekt-admin-test-{}-{:?}.dat",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("db.dat");
         let mut db = open(&p, true).unwrap();
         insert(&mut db, "foo", "bar").unwrap();
         assert!(insert(&mut db, "foo", "duplicate").is_err());
@@ -75,8 +106,5 @@ mod tests {
         change(&mut another, &("foo".into(), "baz".into()), None).unwrap();
         refresh(&mut db).unwrap();
         assert!(db.get_file_content().is_empty());
-        drop(another);
-        drop(db);
-        let _ = std::fs::remove_file(&p);
     }
 }

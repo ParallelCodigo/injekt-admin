@@ -1,8 +1,17 @@
 use crate::db::{self, Pair};
 use injekt2::shard::TErrors;
 use std::{collections::BTreeSet, io::Write, path::Path};
+#[cfg(test)]
 pub fn checked_replace(path: &Path, before: &[Pair], after: &[Pair]) -> Result<(), String> {
-    let mut x = db::open(path, false)?;
+    checked_replace_with(path, before, after, &Default::default())
+}
+pub fn checked_replace_with(
+    path: &Path,
+    before: &[Pair],
+    after: &[Pair],
+    s: &crate::engine::Settings,
+) -> Result<(), String> {
+    let mut x = db::open_with(path, false, s)?;
     x.transaction(|rows| {
         if rows.as_slice() != before {
             return Err(TErrors::SnapshotConflict);
@@ -22,25 +31,18 @@ pub fn validate(rows: &[Pair]) -> Result<(), String> {
     Ok(())
 }
 pub fn snapshot(path: &Path, rows: &[Pair]) -> Result<(), String> {
+    snapshot_with(path, rows, &Default::default())
+}
+pub fn snapshot_with(
+    path: &Path,
+    rows: &[Pair],
+    s: &crate::engine::Settings,
+) -> Result<(), String> {
     validate(rows)?;
-    if path.exists() {
-        return Err("Destination exists; choose a new file.".into());
-    }
-    // Create exclusively to prevent overwriting a concurrent creator.
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(|e| e.to_string())?;
-    let mut x = db::open(path, false)?;
-    x.transaction(|r| {
-        if !r.is_empty() {
-            return Err(TErrors::SnapshotConflict);
-        }
-        *r = rows.to_vec();
-        Ok(())
-    })
-    .map_err(|e| e.to_string())
+    let mut options = s.options(false);
+    options.read_only = false;
+    injekt2::database::Database::create_new(path, options, rows).map_err(|e| e.to_string())?;
+    Ok(())
 }
 pub fn write_file(path: &Path, rows: &[Pair]) -> Result<(), String> {
     let ext = path
@@ -77,14 +79,18 @@ pub fn write_file(path: &Path, rows: &[Pair]) -> Result<(), String> {
     }
     Ok(())
 }
+#[cfg(test)]
 pub fn read_file(path: &Path) -> Result<Vec<Pair>, String> {
+    read_file_with(path, &Default::default())
+}
+pub fn read_file_with(path: &Path, s: &crate::engine::Settings) -> Result<Vec<Pair>, String> {
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_lowercase();
     let rows = match ext.as_str() {
-        "dat" => db::open(path, false)?.get_file_content().to_vec(),
+        "dat" => crate::engine::read_pairs(path, s)?,
         "csv" => {
             let mut r = csv::Reader::from_path(path).map_err(|e| e.to_string())?;
             if !r

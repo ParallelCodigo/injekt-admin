@@ -1,6 +1,6 @@
 [package]
 name = "injekt-admin"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 autobins = false
 default-run = "injekt-admin"
@@ -10,7 +10,7 @@ repository = "https://github.com/ParallelCodigo/injekt-admin"
 readme = "README.md"
 
 [dependencies]
-injekt2 = "=1.0.0"
+injekt2 = "=1.1.0"
 gpui = "=0.2.2"
 gpui-component = "=0.5.1"
 rfd = "0.15"
@@ -23,3 +23,6 @@ tempfile = "3"
 [[bin]]
 name = "injekt-admin"
 path = "src/main.rs"
+
+[dev-dependencies]
+gpui = { version = "=0.2.2", features = ["test-support"] }

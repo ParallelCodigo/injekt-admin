@@ -50,7 +50,7 @@ impl Admin {
             .child(btn("v1-settings-load","Load current settings",false,cx,|a,w,c|{if let Some(i)=a.active{a.settings_target=Some(a.databases[i].path.clone());Self::set(&a.settings_json,a.databases[i].settings.json(),w,c);}}))
             .child(btn("v1-settings-default","Load defaults",false,cx,|a,w,c|{let mut s=engine::Settings::default();if let Some(i)=a.active{s.read_only=a.databases[i].settings.read_only;a.settings_target=Some(a.databases[i].path.clone());}Self::set(&a.settings_json,s.json(),w,c);}))
         )
-        .child(muted("Settings are per open database and saved in explicit workspaces. Resource limits, lock timeouts and automatic checkpoints apply to the 1.0 engine tools; the existing cached conflict-checked editor uses Instance. Read-only applies to all GUI mutations. Byte limits are logical, not a process RAM limit."))
+        .child(muted("Settings are per open database and saved in explicit workspaces. Resource limits and lock timeouts apply to database operations, including the conflict-checked editor and undo/redo. The editor publishes atomic snapshots; automatic checkpoints apply to journal writes. Read-only applies to all GUI mutations. Byte limits are logical, not a process RAM limit."))
         .child(div().h(px(230.)).child(Input::new(&self.settings_json)))
         .child(btn("v1-settings-apply","Validate and apply settings",true,cx,|a,w,c|{
             if a.busy{return;}
@@ -82,6 +82,7 @@ impl Admin {
             .child(btn("v1-bin-check","Inspect binary value",false,cx,|a,_,c|{if let Some(i)=a.active{let p=a.databases[i].path.clone();let s=a.databases[i].settings.clone();let k=Self::text(&a.binary_key,c);a.job(c,"Binary inspection",false,move||engine::binary_info(&p,&s,&k));}}))
             .child(btn("v1-bin-export","Export decoded bytes...",false,cx,|a,_,c|{if let Some(i)=a.active{if let Some(dest)=rfd::FileDialog::new().set_file_name("value.bin").save_file(){let p=a.databases[i].path.clone();let s=a.databases[i].settings.clone();let k=Self::text(&a.binary_key,c);a.job(c,"Binary export",false,move||engine::binary_export(&p,&s,&k,&dest));}}}))
         )
+        .child(self.typed_ui(cx))
         .child(heading("Native atomic batches"))
         .child(muted(r#"JSON array: [{"op":"put","key":"name","value":"Alice"},{"op":"remove","key":"old"}]. Also insert and clear. Unlike the legacy staged editor, this applies to the latest committed data under one lock; no undo revision is created."#))
         .child(div().h(px(130.)).child(Input::new(&self.batch_json)))
