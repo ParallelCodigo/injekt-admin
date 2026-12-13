@@ -82,3 +82,48 @@ fn rendered_tabs_and_edit_workflow(cx: &mut TestAppContext) {
         assert!(Admin::text(&a.settings_json, c).contains("read_only"));
     });
 }
+
+#[gpui::test]
+fn create_database_from_selected_path(cx: &mut TestAppContext) {
+    let temporary = tempfile::tempdir().unwrap();
+    let path = temporary.path().join("new.dat");
+    cx.update(|app| {
+        gpui_component::init(app);
+        Theme::change(ThemeMode::Dark, None, app);
+    });
+    let mut admin = None;
+    let (_, cx) = cx.add_window_view(|w, c| {
+        let a = c.new(|c| Admin::new(w, c));
+        admin = Some(a.clone());
+        Root::new(a, w, c)
+    });
+    let a = admin.unwrap();
+    cx.simulate_resize(size(px(1400.), px(1000.)));
+    cx.update(|_, c| {
+        a.update(c, |a, c| {
+            a.open_selected(None, true, false);
+            assert!(a.databases.is_empty());
+            a.open_selected(Some(path.clone()), true, false);
+            assert!(a.ok, "{}", a.output);
+            assert_eq!(a.active, Some(0));
+            assert!(a.databases[0].pairs().is_empty());
+            c.notify();
+        });
+    });
+    cx.run_until_parked();
+    let original = std::fs::read(&path).unwrap();
+    click(cx, "Data");
+    cx.update(|_, c| {
+        a.update(c, |a, c| {
+            a.open_selected(Some(path.clone()), true, false);
+            assert!(!a.ok);
+            assert_eq!(a.databases.len(), 1);
+            a.open_selected(Some(temporary.path().join("missing").join("new.dat")), true, false);
+            assert!(!a.ok);
+            assert_eq!(a.databases.len(), 1);
+            c.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+}
