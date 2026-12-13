@@ -9,6 +9,7 @@ fn db_at(path: PathBuf, rows: &[(&str, &str)]) -> Database {
         path,
         instance: Some(instance),
         readonly_rows: vec![],
+        typed_rows: None,
         events: vec![],
         settings: Default::default(),
     }

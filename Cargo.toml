@@ -1,6 +1,6 @@
 [package]
 name = "injekt-admin"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 autobins = false
 default-run = "injekt-admin"
@@ -11,8 +11,9 @@ readme = "README.md"
 
 [dependencies]
 injekt2 = "=1.1.0"
-gpui = "=0.2.2"
-gpui-component = "=0.5.1"
+gpui = { package = "gpui-pre", version = "=0.3.16" }
+gpui-component = "=0.13.0"
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16", features = ["font-kit", "wayland", "x11"] }
 rfd = "0.15"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -25,4 +26,4 @@ name = "injekt-admin"
 path = "src/main.rs"
 
 [dev-dependencies]
-gpui = { version = "=0.2.2", features = ["test-support"] }
+gpui = { package = "gpui-pre", version = "=0.3.16", features = ["test-support"] }

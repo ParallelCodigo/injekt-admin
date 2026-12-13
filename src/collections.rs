@@ -25,6 +25,9 @@ pub fn resolve<'a>(def: &Definition, databases: &'a [Database]) -> Result<Blob<'
             .iter()
             .find(|d| d.path == s.path)
             .ok_or_else(|| format!("Reopen source: {}", s.path.display()))?;
+        if db.typed_rows.is_some() {
+            return Err("Use typed slice collection for INJ3".into());
+        }
         let rows = db.pairs();
         let slice = if let Some((a, b)) = s.range {
             rows.get(a..b).ok_or_else(|| {
@@ -74,6 +77,7 @@ mod tests {
             path: p.clone(),
             instance: Some(instance),
             readonly_rows: vec![],
+            typed_rows: None,
             events: vec![],
             settings: Default::default(),
         };
@@ -106,4 +110,100 @@ mod tests {
         drop(databases);
         let _ = std::fs::remove_file(p);
     }
+}
+
+/// Typed sources retain borrowed raw values; never project binary bytes into Blob strings.
+pub enum BorrowedSlice<'a> {
+    Text(&'a [crate::db::Pair]),
+    Typed(&'a [(String, injekt2::database::Value)]),
+}
+impl BorrowedSlice<'_> {
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Text(r) => r.len(),
+            Self::Typed(r) => r.len(),
+        }
+    }
+    pub fn first_key(&self) -> Option<&str> {
+        match self {
+            Self::Text(r) => r.first().map(|p| p.0.as_str()),
+            Self::Typed(r) => r.first().map(|p| p.0.as_str()),
+        }
+    }
+    pub fn preview(&self, i: usize, shown: bool) -> (&str, String) {
+        match self {
+            Self::Text(r) => (
+                &r[i].0,
+                if shown {
+                    crate::short(&r[i].1, 100)
+                } else {
+                    crate::bytes(r[i].1.len() as u64)
+                },
+            ),
+            Self::Typed(r) => (&r[i].0, crate::typed_model::preview(&r[i].1, shown)),
+        }
+    }
+}
+pub fn has_typed(def: &Definition, dbs: &[Database]) -> bool {
+    def.sources.iter().any(|s| {
+        dbs.iter()
+            .any(|d| d.path == s.path && d.typed_rows.is_some())
+    })
+}
+pub fn resolve_mixed<'a>(
+    def: &Definition,
+    dbs: &'a [Database],
+) -> Result<Vec<BorrowedSlice<'a>>, String> {
+    def.sources
+        .iter()
+        .map(|s| {
+            let d = dbs
+                .iter()
+                .find(|d| d.path == s.path)
+                .ok_or_else(|| format!("Reopen source: {}", s.path.display()))?;
+            let (a, b) = s.range.unwrap_or((0, d.pairs().len()));
+            let missing = || format!("Range {}..{} no longer exists in {}", a + 1, b, d.name());
+            if let Some(r) = &d.typed_rows {
+                Ok(BorrowedSlice::Typed(r.get(a..b).ok_or_else(missing)?))
+            } else {
+                Ok(BorrowedSlice::Text(
+                    d.pairs().get(a..b).ok_or_else(missing)?,
+                ))
+            }
+        })
+        .collect()
+}
+pub fn mixed_code(def: &Definition, dbs: &[Database]) -> Result<String, String> {
+    resolve_mixed(def, dbs)?;
+    let mut code = String::from(
+        "use injekt2::database::{Database, TypedDatabase, Options, Value};\nfn main() -> Result<(), Box<dyn std::error::Error>> {\n    enum Slice<'a> { Text(&'a [(String,String)]), Typed(&'a [(String,Value)]) }\n    let options = Options { read_only: true, create_if_missing: false, ..Default::default() };\n",
+    );
+    for (j, s) in def.sources.iter().enumerate() {
+        let db = dbs.iter().find(|d| d.path == s.path).unwrap();
+        let constructor = if db.typed_rows.is_some() {
+            "TypedDatabase::open"
+        } else {
+            "Database::open_with"
+        };
+        code.push_str(&format!(
+            "    let rows{j} = {constructor}({:?}, options.clone())?.entries()?;\n",
+            s.path.to_string_lossy()
+        ));
+    }
+    code.push_str("    let slices = vec![\n");
+    for (j, s) in def.sources.iter().enumerate() {
+        let db = dbs.iter().find(|d| d.path == s.path).unwrap();
+        let variant = if db.typed_rows.is_some() {
+            "Typed"
+        } else {
+            "Text"
+        };
+        let range = match s.range {
+            Some((a, b)) => format!("rows{j}.get({a}..{b}).ok_or(\"range unavailable\")?"),
+            None => format!("&rows{j}"),
+        };
+        code.push_str(&format!("        Slice::{variant}({range}),\n"));
+    }
+    code.push_str("    ];\n    for slice in slices { match slice { Slice::Text(r) => println!(\"{} text entries\", r.len()), Slice::Typed(r) => println!(\"{} typed entries\", r.len()) } }\n    Ok(())\n}\n");
+    Ok(code)
 }

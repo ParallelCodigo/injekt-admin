@@ -5,7 +5,7 @@ Native GPUI desktop administration for the Injekt2 1.1.0 embedded key-value engi
 ## Installation
 
 ```sh
-cargo install injekt-admin --version 0.4.0 --locked
+cargo install injekt-admin --version 0.5.0 --locked
 injekt-admin
 ```
 
@@ -13,7 +13,7 @@ Or clone the repository and run `cargo run --locked`. This release was developed
 
 ## Workspaces and databases
 
-Open or create local .dat databases. The File menu saves and reopens explicit JSON workspace files (new destinations only); they store paths, collection definitions, active tab and selected preferences, not key-value data. The data tab supports contains, exact, prefix, suffix and regex searches. Values are hidden by default. Auto-refresh polls file metadata every two seconds when enabled.
+Open or create local .dat and .inj3 databases. Use + Typed to create an INJ3 file. The File menu saves and reopens explicit JSON workspace files (new destinations only); they store paths, collection definitions, active tab and selected preferences, not key-value data. The data tab supports contains, exact, prefix, suffix and regex searches. Values are hidden by default. Auto-refresh polls file metadata every two seconds when enabled.
 
 ## Administration
 
@@ -63,23 +63,44 @@ workspace files retain access mode and engine settings; old workspaces still loa
 - Maintenance and Administration > Integrity / storage provide full integrity
   reports, confirmed tail repair, and native checkpoints.
 
-The cached data editor, comparison and transaction revisions use the configured Database API with exact conflict checks. Native limits and lock acquisition timeouts now cover these operations. Read-only mode
+The cached data editor, comparison and transaction revisions use the configured Database API with exact conflict checks. Resource limits and lock acquisition timeouts cover these database operations. Read-only mode
 applies to GUI writes, not other applications; coordinated access still requires
 the lock sidecar. The normal cached grid still loads live values in memory.
-Streaming queries avoid a separate full-value buffer. Legacy INJ2 binary values remain encoded text. Engine
+Streaming queries avoid a separate full-value buffer. INJ2 retains its explicit hex encoding. INJ3 stores raw binary values with an explicit type marker. Engine
 resource limits are logical sizes, not a hard RAM cap. Native batch operations
 do not enter the legacy transaction undo history.
 
-## Native typed storage (INJ3)
+## Native typed databases (INJ3)
 
-Administration > Engine 1.0 includes separate native typed-file tools:
-create a new file, select and inspect it, store raw bytes, export raw bytes,
-and create a backup. Copy an existing text database into a new INJ3 file;
-the optional hex-decoding confirmation changes matching encoded values into
-binary. No automatic conversion or source overwrite occurs. The text grid,
-visualization and borrowed Blob collections still use the INJ2 string format.
-The typed file tool uses the active database's limits and read-only setting.
-INJ3 uses whole atomic snapshots and requires Injekt2 1.1 or later.
+Use Open to load a typed database by its header, or + Typed to create one.
+Typed databases appear in the same object explorer, dashboard, Data,
+Properties, Visualization, Activity, Maintenance, Data Collections and
+Administration tabs. The grid identifies text or binary values and their
+actual byte lengths. Binary previews are bounded and hidden by default;
+use hex input in the editor to insert, update or delete typed values.
+Typed edits reject duplicate-key ambiguity and stale values. Text and raw
+binary remain distinct even when a string resembles the legacy encoding.
+The visualization measures actual stored payload lengths.
+
+Mixed collection definitions borrow text slices and typed slices without
+converting native binary values into strings. Text-only collections still
+use Injekt2 Blob and BlobCollection. Mixed collections use an application
+level enum of borrowed slices, retain source order/ranges, support first-key
+lookup and generate equivalent Rust code. Workspaces store definitions,
+paths and settings only, not binary payloads.
+
+INJ3 Administration and Maintenance provide access settings, validated
+inspection, backup, refresh and raw binary export. INJ3 is snapshot-only;
+journal recovery, the INJ2 text transaction console, its undo/redo history,
+and INJ2 CSV/TXT exchange do not operate on typed databases. Use the typed
+grid for updates. Existing INJ2 tools remain available for text databases.
+
+## Rendering and tests
+
+GPUI pre-release 0.3.16 and gpui-component 0.13.0 replace the older dependency
+chain that included proc-macro-error2. Single-line inputs and text areas
+retain their respective editing modes. The main open/create dialogs use
+GPUI native platform prompts; tests can drive their simulated responses.
 
 ## Reliability and limitations
 

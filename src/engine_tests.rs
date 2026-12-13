@@ -219,3 +219,93 @@ fn typed_report_hides_values() {
     assert!(r.contains("b | binary | 3 bytes"));
     assert!(!r.contains("secret"));
 }
+
+#[test]
+fn typed_grid_mixed_slices_preserve_raw_values_and_conflicts() {
+    use crate::{
+        Definition, Source,
+        collections::{self, BorrowedSlice},
+        typed_model,
+    };
+    use injekt2::database::{TypedDatabase, Value};
+    let t = tempfile::tempdir().unwrap();
+    let path = t.path().join("native.inj3");
+    let text = t.path().join("text.dat");
+    let s = Settings::default();
+    let native = TypedDatabase::create_new(
+        &path,
+        s.options(false),
+        &vec![
+            ("k".into(), Value::Binary(vec![0, 255, 128])),
+            ("literal".into(), Value::Text("injekt:hex:v1:ff".into())),
+        ],
+    )
+    .unwrap();
+    let typed = Database::load(path.clone(), false, s.clone()).unwrap();
+    assert_eq!(typed.value_len(0), 3);
+    assert_eq!(typed.value_len(1), "injekt:hex:v1:ff".len());
+    assert!(typed.value_preview(0, false).contains("Binary | 3 bytes"));
+    let mut plain = Database::load(text.clone(), true, s.clone()).unwrap();
+    db::insert(plain.instance.as_mut().unwrap(), "text", "hello").unwrap();
+    let mut databases = vec![plain, typed];
+    let def = Definition {
+        name: "mixed".into(),
+        category: "test".into(),
+        sources: vec![
+            Source {
+                path: text,
+                range: None,
+            },
+            Source {
+                path: path.clone(),
+                range: Some((0, 1)),
+            },
+        ],
+    };
+    let slices = collections::resolve_mixed(&def, &databases).unwrap();
+    assert!(matches!(slices[0], BorrowedSlice::Text(_)));
+    match &slices[1] {
+        BorrowedSlice::Typed(r) => {
+            assert_eq!(r[0].1, Value::Binary(vec![0, 255, 128]));
+            assert!(std::ptr::eq(
+                &r[0],
+                &databases[1].typed_rows.as_ref().unwrap()[0]
+            ));
+        }
+        _ => panic!("typed value lost"),
+    }
+    let code = collections::mixed_code(&def, &databases).unwrap();
+    assert!(code.contains("TypedDatabase::open"));
+    assert!(code.contains("Slice::Typed"));
+    assert!(collections::resolve(&def, &databases).is_err());
+    drop(slices);
+    let old = databases[1].typed_rows.as_ref().unwrap()[0].clone();
+    native.put("k", Value::Binary(vec![1])).unwrap();
+    assert!(
+        typed_model::change(
+            &mut databases[1],
+            Some(&old),
+            "k",
+            Some(Value::Text("bad".into()))
+        )
+        .is_err()
+    );
+    databases[1].refresh().unwrap();
+    let old = databases[1].typed_rows.as_ref().unwrap()[0].clone();
+    typed_model::change(
+        &mut databases[1],
+        Some(&old),
+        "k",
+        Some(Value::Binary(vec![9, 0])),
+    )
+    .unwrap();
+    assert_eq!(native.get("k").unwrap(), Some(Value::Binary(vec![9, 0])));
+    let ro = Settings {
+        read_only: true,
+        ..s
+    };
+    databases[1].apply_settings(ro).unwrap();
+    assert!(
+        typed_model::change(&mut databases[1], None, "no", Some(Value::Text("v".into()))).is_err()
+    );
+}

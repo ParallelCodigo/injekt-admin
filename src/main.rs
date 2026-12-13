@@ -3,6 +3,7 @@ mod collections;
 mod db;
 mod engine;
 mod tools;
+mod typed_model;
 mod typed_ui;
 mod v1_ui;
 use collections::{Collections, Definition, Source};
@@ -10,7 +11,7 @@ use db::Pair;
 use gpui::{prelude::*, *};
 use gpui_component::{
     Root, Theme, ThemeMode,
-    input::{Input, InputState},
+    input::{Input, InputState, Textarea, TextareaState},
 };
 
 use std::{
@@ -43,6 +44,18 @@ const MODES: [&str; 6] = [
     "Engine 1.0",
 ];
 const SEARCH: [&str; 5] = ["Contains", "Exact", "Prefix", "Suffix", "Regex"];
+enum Field {
+    Single(Entity<InputState>),
+    Multi(Entity<TextareaState>),
+}
+impl Field {
+    fn element(&self, disabled: bool) -> AnyElement {
+        match self {
+            Self::Single(x) => Input::new(x).disabled(disabled).into_any_element(),
+            Self::Multi(x) => Textarea::new(x).disabled(disabled).into_any_element(),
+        }
+    }
+}
 struct Event {
     time: String,
     action: String,
@@ -53,11 +66,25 @@ struct Database {
     path: PathBuf,
     instance: Option<db::Cached>,
     readonly_rows: Vec<Pair>,
+    typed_rows: Option<injekt2::database::TypedRows>,
     events: Vec<Event>,
     settings: engine::Settings,
 }
 impl Database {
     fn load(path: PathBuf, create: bool, settings: engine::Settings) -> Result<Self, String> {
+        if (create && typed_model::typed_name(&path)) || (!create && typed_model::is_typed(&path)?)
+        {
+            let typed_rows = typed_model::load(&path, &settings, create)?;
+            let readonly_rows = typed_model::projection(&typed_rows);
+            return Ok(Self {
+                path,
+                instance: None,
+                readonly_rows,
+                typed_rows: Some(typed_rows),
+                events: vec![],
+                settings,
+            });
+        }
         let (instance, readonly_rows) = if settings.read_only {
             if create {
                 return Err("Cannot create a read-only database".into());
@@ -70,11 +97,18 @@ impl Database {
             path,
             instance,
             readonly_rows,
+            typed_rows: None,
             events: vec![],
             settings,
         })
     }
     fn refresh(&mut self) -> Result<(), String> {
+        if self.typed_rows.is_some() {
+            let rows = typed_model::load(&self.path, &self.settings, false)?;
+            self.readonly_rows = typed_model::projection(&rows);
+            self.typed_rows = Some(rows);
+            return Ok(());
+        }
         if let Some(instance) = &mut self.instance {
             db::refresh(instance)
         } else {
@@ -83,6 +117,13 @@ impl Database {
         }
     }
     fn apply_settings(&mut self, next: engine::Settings) -> Result<(), String> {
+        if self.typed_rows.is_some() {
+            let rows = typed_model::load(&self.path, &next, false)?;
+            self.readonly_rows = typed_model::projection(&rows);
+            self.typed_rows = Some(rows);
+            self.settings = next;
+            return Ok(());
+        }
         if next.read_only {
             let rows = engine::read_pairs(&self.path, &next)?;
             self.instance = None;
@@ -106,6 +147,21 @@ impl Database {
             .as_ref()
             .map(db::Cached::get_file_content)
             .unwrap_or(&self.readonly_rows)
+    }
+    fn value_len(&self, j: usize) -> usize {
+        self.typed_rows
+            .as_ref()
+            .map(|r| typed_model::len(&r[j].1))
+            .unwrap_or_else(|| self.pairs()[j].1.len())
+    }
+    fn value_preview(&self, j: usize, shown: bool) -> String {
+        if let Some(r) = &self.typed_rows {
+            typed_model::preview(&r[j].1, shown)
+        } else if shown {
+            short(&self.pairs()[j].1, 80)
+        } else {
+            format!("Hidden | {}", bytes(self.value_len(j) as u64))
+        }
     }
     fn size(&self) -> u64 {
         std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0)
@@ -177,6 +233,8 @@ fn btn(
     div()
         .id(id)
         .debug_selector(|| label.to_string())
+        .role(gpui::Role::Button)
+        .aria_label(label.clone())
         .cursor_pointer()
         .px_2()
         .py_1()
@@ -196,6 +254,8 @@ enum Edit {
     Insert,
     Update(Pair),
     Delete(Pair),
+    TypedUpdate((String, injekt2::database::Value)),
+    TypedDelete((String, injekt2::database::Value)),
 }
 #[derive(Clone)]
 struct Revision {
@@ -227,27 +287,28 @@ struct Admin {
     show_collection_values: bool,
     sidebar_width: f32,
     resizing: bool,
-    filter: Entity<InputState>,
-    key: Entity<InputState>,
-    value: Entity<InputState>,
+    filter: Field,
+    key: Field,
+    value: Field,
     editor: Option<Edit>,
-    name: Entity<InputState>,
-    category: Entity<InputState>,
-    category_edit: Entity<InputState>,
+    typed_binary: bool,
+    name: Field,
+    category: Field,
+    category_edit: Field,
     measurements: Vec<(String, f64)>,
-    range: Entity<InputState>,
-    lookup: Entity<InputState>,
-    group_name: Entity<InputState>,
-    script: Entity<InputState>,
-    bench: Entity<InputState>,
-    settings_json: Entity<InputState>,
+    range: Field,
+    lookup: Field,
+    group_name: Field,
+    script: Field,
+    bench: Field,
+    settings_json: Field,
     settings_target: Option<PathBuf>,
     typed_path: Option<PathBuf>,
-    query_start: Entity<InputState>,
-    query_end: Entity<InputState>,
-    binary_key: Entity<InputState>,
-    binary_hex: Entity<InputState>,
-    batch_json: Entity<InputState>,
+    query_start: Field,
+    query_end: Field,
+    binary_key: Field,
+    binary_hex: Field,
+    batch_json: Field,
     collections: Collections,
     source: usize,
     group: usize,
@@ -269,13 +330,15 @@ struct Admin {
 impl Admin {
     fn new(w: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut mk = |hint: &str, multi: bool| {
-            let x = cx.new(|cx| {
-                InputState::new(w, cx)
-                    .placeholder(hint.to_string())
-                    .multi_line(multi)
-            });
-            cx.observe(&x, |_, _, cx| cx.notify()).detach();
-            x
+            if multi {
+                let x = cx.new(|c| TextareaState::new(w, c).placeholder(hint.to_string()));
+                cx.observe(&x, |_, _, c| c.notify()).detach();
+                Field::Multi(x)
+            } else {
+                let x = cx.new(|c| InputState::new(w, c).placeholder(hint.to_string()));
+                cx.observe(&x, |_, _, c| c.notify()).detach();
+                Field::Single(x)
+            }
         };
         Self {
             databases: vec![],
@@ -291,6 +354,7 @@ impl Admin {
             key: mk("Key", false),
             value: mk("Value", true),
             editor: None,
+            typed_binary: false,
             name: mk("Collection name", false),
             category: mk("Category", false),
             category_edit: mk("New category", false),
@@ -327,11 +391,17 @@ impl Admin {
             confirm_checkpoint: false,
         }
     }
-    fn text(e: &Entity<InputState>, cx: &App) -> String {
-        e.read(cx).value().to_string()
+    fn text(e: &Field, cx: &App) -> String {
+        match e {
+            Field::Single(x) => x.read(cx).value().to_string(),
+            Field::Multi(x) => x.read(cx).value().to_string(),
+        }
     }
-    fn set(e: &Entity<InputState>, s: String, w: &mut Window, cx: &mut Context<Self>) {
-        e.update(cx, |x, c| x.set_value(s, w, c));
+    fn set(e: &Field, s: String, w: &mut Window, cx: &mut Context<Self>) {
+        match e {
+            Field::Single(x) => x.update(cx, |x, c| x.set_value(s, w, c)),
+            Field::Multi(x) => x.update(cx, |x, c| x.set_value(s, w, c)),
+        };
     }
     fn status(&mut self, s: impl Into<String>, ok: bool) {
         self.status = s.into();
@@ -354,22 +424,73 @@ impl Admin {
         self.confirm_checkpoint = false;
         self.menu = 0;
     }
-    fn open(&mut self, create: bool) {
-        self.open_mode(create, false);
+    fn open(&mut self, create: bool, cx: &mut Context<Self>) {
+        self.open_mode(create, false, cx);
     }
-    fn open_mode(&mut self, create: bool, read_only: bool) {
+    fn open_mode(&mut self, create: bool, read_only: bool, cx: &mut Context<Self>) {
+        self.open_dialog(create, read_only, "database.dat", cx);
+    }
+    fn open_dialog(&mut self, create: bool, read_only: bool, name: &str, cx: &mut Context<Self>) {
         if self.busy {
             self.status("Wait for the current operation to finish.", false);
             return;
         }
-        let dialog = rfd::FileDialog::new().add_filter("Injekt database", &["dat"]);
-        let p = if create {
-            dialog.set_file_name("database.dat").save_file()
+        self.busy = true;
+        if create {
+            let dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let receiver = cx.prompt_for_new_path(&dir, Some(name));
+            cx.spawn(async move |this, cx| {
+                let result = receiver
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|x| x.map_err(|e| e.to_string()));
+                let _ = this.update(cx, |a, c| {
+                    a.busy = false;
+                    match result {
+                        Ok(p) => a.open_selected(p, true, read_only),
+                        Err(e) => a.status(e, false),
+                    }
+                    c.notify();
+                });
+            })
+            .detach();
         } else {
-            dialog.pick_file()
-        };
+            let receiver = cx.prompt_for_paths(PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: false,
+                prompt: Some("Open Injekt database".into()),
+            });
+            cx.spawn(async move |this, cx| {
+                let result = receiver
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|x| x.map_err(|e| e.to_string()));
+                let _ = this.update(cx, |a, c| {
+                    a.busy = false;
+                    match result {
+                        Ok(p) => {
+                            a.open_selected(p.and_then(|mut paths| paths.pop()), false, read_only)
+                        }
+                        Err(e) => a.status(e, false),
+                    }
+                    c.notify();
+                });
+            })
+            .detach();
+        }
+    }
+    fn open_selected(&mut self, p: Option<PathBuf>, create: bool, read_only: bool) {
         if let Some(path) = p {
-            if let Some(i) = self.databases.iter().position(|d| d.path == path) {
+            if let Some(i) = self.databases.iter().position(|d| {
+                d.path == path
+                    || (d
+                        .path
+                        .canonicalize()
+                        .ok()
+                        .zip(path.canonicalize().ok())
+                        .is_some_and(|(a, b)| a == b))
+            }) {
                 if read_only && !self.busy {
                     let mut settings = self.databases[i].settings.clone();
                     settings.read_only = true;
@@ -550,9 +671,21 @@ impl Admin {
         let (k, v) = match &e {
             Edit::Insert => (String::new(), String::new()),
             Edit::Update(p) | Edit::Delete(p) => p.clone(),
+            Edit::TypedUpdate((k, v)) | Edit::TypedDelete((k, v)) => (
+                k.clone(),
+                match v {
+                    injekt2::database::Value::Text(t) => t.clone(),
+                    injekt2::database::Value::Binary(b) => typed_model::hex(b),
+                },
+            ),
         };
         Self::set(&self.key, k, w, cx);
         Self::set(&self.value, v, w, cx);
+        self.typed_binary = matches!(
+            &e,
+            Edit::TypedUpdate((_, injekt2::database::Value::Binary(_)))
+                | Edit::TypedDelete((_, injekt2::database::Value::Binary(_)))
+        );
         self.editor = Some(e);
     }
     fn submit(&mut self, cx: &App) {
@@ -564,6 +697,36 @@ impl Admin {
         };
         let k = Self::text(&self.key, cx);
         let v = Self::text(&self.value, cx);
+        if self.databases[i].typed_rows.is_some() {
+            use injekt2::database::Value;
+            let old = match &e {
+                Edit::TypedUpdate(p) | Edit::TypedDelete(p) => Some(p),
+                Edit::Insert => None,
+                _ => {
+                    self.status("Invalid typed editor state", false);
+                    return;
+                }
+            };
+            let v = if matches!(e, Edit::TypedDelete(_)) {
+                None
+            } else if self.typed_binary {
+                match engine::parse_hex(&v) {
+                    Ok(b) => Some(Value::Binary(b)),
+                    Err(e) => {
+                        self.status(e, false);
+                        return;
+                    }
+                }
+            } else {
+                Some(Value::Text(v))
+            };
+            let r = typed_model::change(&mut self.databases[i], old, &k, v);
+            if r.is_ok() {
+                self.editor = None;
+            }
+            self.report("Typed edit", r.map(|_| "Committed".into()));
+            return;
+        }
         let Some(d) = self.databases[i].instance.as_mut() else {
             self.status("Read-only database", false);
             return;
@@ -572,6 +735,7 @@ impl Admin {
             Edit::Insert => ("Insert", db::insert(d, &k, &v)),
             Edit::Update(p) => ("Update", db::change(d, &p, Some(&v))),
             Edit::Delete(p) => ("Delete", db::change(d, &p, None)),
+            _ => ("Edit", Err("Invalid text editor state".into())),
         };
         if r.is_ok() {
             self.editor = None
@@ -642,7 +806,8 @@ impl Admin {
         let payload = d
             .pairs()
             .iter()
-            .map(|p| p.0.len() + p.1.len())
+            .enumerate()
+            .map(|(j, p)| p.0.len() + d.value_len(j))
             .sum::<usize>();
         div()
             .flex()
@@ -667,7 +832,11 @@ impl Admin {
             )
             .child(heading("Database overview"))
             .child("Embedded local key-value storage")
-            .child(muted("Injekt2 1.1.0 · UTF-8 strings · durable snapshots"))
+            .child(muted(if d.typed_rows.is_some() {
+                "Injekt2 1.1.0 | native typed snapshots"
+            } else {
+                "Injekt2 1.1.0 | UTF-8 strings | durable snapshots"
+            }))
             .child(heading("Recent activity"))
             .children(d.events.iter().rev().take(8).map(event_row))
     }
@@ -710,7 +879,7 @@ impl Admin {
             }));
         let filter = row()
             .child("Filter")
-            .child(div().w(px(260.)).child(Input::new(&self.filter)))
+            .child(div().w(px(260.)).child(self.filter.element(false)))
             .child(btn(
                 "search-mode",
                 SEARCH[self.search],
@@ -742,7 +911,7 @@ impl Admin {
             }
         }
         if let Some(e) = self.editor.clone() {
-            let delete = matches!(e, Edit::Delete(_));
+            let delete = matches!(e, Edit::Delete(_) | Edit::TypedDelete(_));
             let insert = matches!(e, Edit::Insert);
             root = root.child(
                 panel()
@@ -754,11 +923,26 @@ impl Admin {
                         "Edit entry"
                     }))
                     .child("Key")
-                    .child(Input::new(&self.key).disabled(!insert))
+                    .child(self.key.element(!insert))
                     .when(!delete, |d| {
                         d.child("Value")
-                            .child(div().h(px(110.)).child(Input::new(&self.value)))
-                            .child(muted("Leading and trailing whitespace is trimmed."))
+                            .child(div().h(px(110.)).child(self.value.element(false)))
+                            .when(self.databases[i].typed_rows.is_some(), |d| {
+                                d.child(btn(
+                                    "typed-kind",
+                                    if self.typed_binary {
+                                        "Binary (hex)"
+                                    } else {
+                                        "Text (UTF-8)"
+                                    },
+                                    self.typed_binary,
+                                    cx,
+                                    |a, _, _| a.typed_binary = !a.typed_binary,
+                                ))
+                            })
+                            .when(self.databases[i].typed_rows.is_none(), |d| {
+                                d.child(muted("Leading and trailing whitespace is trimmed."))
+                            })
                     })
                     .when(delete, |d| d.child("Permanently delete this entry?"))
                     .child(
@@ -782,7 +966,7 @@ impl Admin {
                 .bg(rgb(PANEL))
                 .p_2()
                 .child(div().w(px(230.)).child("KEY"))
-                .child(div().flex_1().child("VALUE / UTF-8 SIZE")),
+                .child(div().flex_1().child("VALUE / TYPE / SIZE")),
         )
         .child(
             uniform_list(
@@ -793,8 +977,7 @@ impl Admin {
                         .filter_map(|n| {
                             let j = *indices.get(n)?;
                             let p = a.databases.get(i)?.pairs().get(j)?.clone();
-                            let ep = p.clone();
-                            let dp = p.clone();
+                            let preview = a.databases[i].value_preview(j, shown);
                             Some(
                                 div()
                                     .flex()
@@ -807,20 +990,52 @@ impl Admin {
                                     .child(
                                         div().w(px(230.)).overflow_hidden().child(short(&p.0, 42)),
                                     )
-                                    .child(div().flex_1().overflow_hidden().child(if shown {
-                                        short(&p.1, 80)
-                                    } else {
-                                        format!("Hidden · {}", bytes(p.1.len() as u64))
-                                    }))
+                                    .child(div().flex_1().overflow_hidden().child(preview))
                                     .child(btn(("edit", j), "Edit", false, cx, move |a, w, c| {
-                                        a.edit(Edit::Update(ep.clone()), w, c)
+                                        if let Some(e) = a
+                                            .databases
+                                            .get(i)
+                                            .and_then(|d| d.typed_rows.as_ref())
+                                            .and_then(|r| r.get(j))
+                                            .cloned()
+                                            .map(Edit::TypedUpdate)
+                                            .or_else(|| {
+                                                a.databases
+                                                    .get(i)?
+                                                    .pairs()
+                                                    .get(j)
+                                                    .cloned()
+                                                    .map(Edit::Update)
+                                            })
+                                        {
+                                            a.edit(e, w, c)
+                                        }
                                     }))
                                     .child(btn(
                                         ("delete", j),
                                         "Delete",
                                         false,
                                         cx,
-                                        move |a, w, c| a.edit(Edit::Delete(dp.clone()), w, c),
+                                        move |a, w, c| {
+                                            if let Some(e) = a
+                                                .databases
+                                                .get(i)
+                                                .and_then(|d| d.typed_rows.as_ref())
+                                                .and_then(|r| r.get(j))
+                                                .cloned()
+                                                .map(Edit::TypedDelete)
+                                                .or_else(|| {
+                                                    a.databases
+                                                        .get(i)?
+                                                        .pairs()
+                                                        .get(j)
+                                                        .cloned()
+                                                        .map(Edit::Delete)
+                                                })
+                                            {
+                                                a.edit(e, w, c)
+                                            }
+                                        },
                                     )),
                             )
                         })
@@ -844,7 +1059,14 @@ impl Admin {
                     "Read/write".into()
                 },
             ),
-            ("Model", "String key / string value".into()),
+            (
+                "Model",
+                if d.typed_rows.is_some() {
+                    "INJ3 typed text/binary".into()
+                } else {
+                    "INJ2 string key/value".into()
+                },
+            ),
             ("File size", bytes(d.size())),
             ("Entry count", d.pairs().len().to_string()),
             ("Scope", "Local filesystem".into()),
@@ -938,10 +1160,10 @@ impl Admin {
                     .child("No stored keys"),
             );
         }
-        for (j, ((k, v), (x, y))) in d.pairs().iter().take(n).zip(coords).enumerate() {
+        for (j, ((k, _v), (x, y))) in d.pairs().iter().take(n).zip(coords).enumerate() {
             let key = k.clone();
             let label = if span > 90. {
-                format!("{} · {}", short(k, 12), bytes(v.len() as u64))
+                format!("{} · {}", short(k, 12), bytes(d.value_len(j) as u64))
             } else {
                 short(k, 8)
             };
@@ -968,9 +1190,14 @@ impl Admin {
                     ),
             );
         }
-        let mut top: Vec<_> = d.pairs().iter().collect();
-        top.sort_unstable_by_key(|p| std::cmp::Reverse(p.1.len()));
-        let max = top.first().map(|p| p.1.len()).unwrap_or(1).max(1);
+        let mut top: Vec<_> = d
+            .pairs()
+            .iter()
+            .enumerate()
+            .map(|(j, p)| (&p.0, d.value_len(j)))
+            .collect();
+        top.sort_unstable_by_key(|p| std::cmp::Reverse(p.1));
+        let max = top.first().map(|p| p.1).unwrap_or(1).max(1);
         div()
             .flex()
             .flex_col()
@@ -989,20 +1216,25 @@ impl Admin {
             )
             .child(graph)
             .child(muted(format!("Showing {n} of {} keys", d.pairs().len())))
-            .child(heading("Largest values by UTF-8 byte length"))
+            .child(heading("Largest values by stored byte length"))
             .children(top.into_iter().take(10).map(|(k, v)| {
                 row()
                     .child(div().w(px(145.)).child(short(k, 22)))
                     .child(
                         div()
-                            .w(px(220. * v.len() as f32 / max as f32))
+                            .w(px(220. * v as f32 / max as f32))
                             .h(px(12.))
                             .bg(rgb(BLUE)),
                     )
-                    .child(bytes(v.len() as u64))
+                    .child(bytes(v as u64))
             }))
     }
     fn maintenance(&self, cx: &mut Context<Self>) -> Div {
+        if let Some(i) = self.active {
+            if self.databases[i].typed_rows.is_some() {
+                return self.typed_active_ui(i, cx);
+            }
+        }
         let mut out = div()
             .flex()
             .flex_col()
@@ -1080,8 +1312,8 @@ impl Admin {
             ))
             .child(
                 row()
-                    .child(div().w(px(210.)).child(Input::new(&self.name)))
-                    .child(div().w(px(160.)).child(Input::new(&self.category)))
+                    .child(div().w(px(210.)).child(self.name.element(false)))
+                    .child(div().w(px(160.)).child(self.category.element(false)))
                     .child(btn(
                         "new-collection",
                         "+ New collection",
@@ -1126,7 +1358,7 @@ impl Admin {
             .child(heading("Collection Groups (BlobCollection)"))
             .child(
                 row()
-                    .child(div().w(px(220.)).child(Input::new(&self.group_name)))
+                    .child(div().w(px(220.)).child(self.group_name.element(false)))
                     .child(btn("new-group", "New group", false, cx, |a, _, c| {
                         let n = Self::text(&a.group_name, c).trim().to_owned();
                         if !n.is_empty() && !a.collections.groups.iter().any(|g| g.0 == n) {
@@ -1166,7 +1398,18 @@ impl Admin {
             }
             let mut blobs = injekt2::local::BlobCollection::new();
             let mut missing = 0;
+            let mut typed_count = 0;
             for n in members {
+                if let Some(def) = self.collections.items.iter().find(|d| &d.name == n) {
+                    if collections::has_typed(def, &self.databases) {
+                        if collections::resolve_mixed(def, &self.databases).is_ok() {
+                            typed_count += 1;
+                        } else {
+                            missing += 1;
+                        }
+                        continue;
+                    }
+                }
                 if let Some(b) = self
                     .collections
                     .items
@@ -1181,7 +1424,7 @@ impl Admin {
             }
             groups = groups.child(g.child(muted(format!(
                 "{} resolved collections · {missing} unavailable",
-                blobs.len()
+                blobs.len() + typed_count
             ))));
         }
         out = out.child(groups);
@@ -1196,7 +1439,7 @@ impl Admin {
                 row()
                     .child(heading(def.name.clone()))
                     .child(muted(format!("Category: {}", def.category)))
-                    .child(div().w(px(160.)).child(Input::new(&self.category_edit)))
+                    .child(div().w(px(160.)).child(self.category_edit.element(false)))
                     .child(btn(
                         "update-category",
                         "Update category",
@@ -1248,7 +1491,7 @@ impl Admin {
         out = out.child(choices);
         out = out.child(
             row()
-                .child(div().w(px(250.)).child(Input::new(&self.range)))
+                .child(div().w(px(250.)).child(self.range.element(false)))
                 .child(btn(
                     "add-source",
                     "Add source slice",
@@ -1278,6 +1521,7 @@ impl Admin {
                 out = out.child(
                     div()
                         .id("drag-range")
+                        .debug_selector(|| "drag-range".into())
                         .p_2()
                         .bg(rgb(PANEL))
                         .cursor_move()
@@ -1295,6 +1539,7 @@ impl Admin {
         out = out.child(
             div()
                 .id("drop-source")
+                .debug_selector(|| "drop-source".into())
                 .p_3()
                 .border_1()
                 .border_color(rgb(BLUE))
@@ -1337,10 +1582,10 @@ impl Admin {
                 },
             )));
         }
-        out=out.child(panel().child(heading("Dependency explorer")).children(def.sources.iter().enumerate().map(|(j,s)|muted(format!("{} → {} {:?}",j+1,s.path.display(),s.range)))).child(btn("copy-code","Copy equivalent Rust code",false,cx,move|a,_,c|{let def=&a.collections.items[i];let mut code=String::from("use injekt2::{local::Blob, shard::Instance};\nfn main() -> Result<(), Box<dyn std::error::Error>> {\n");for(j,s)in def.sources.iter().enumerate(){code.push_str(&format!("    let mut db{j} = Instance::init({:?})?;\n    db{j}.read_data()?;\n",s.path.to_string_lossy()));}code.push_str(&format!("    let mut blob = Blob::new({:?}, {:?});\n",def.category,def.name));for(j,s)in def.sources.iter().enumerate(){let expr=match s.range{Some((a,b))=>format!("db{j}.get_file_content().get({a}..{b}).ok_or(\"range unavailable\")?"),None=>format!("db{j}.get_file_content()")};code.push_str(&format!("    blob.append_content({expr});\n"));}code.push_str("    println!(\"{} pairs\", blob.iter_pairs().count());\n    Ok(())\n}\n");c.write_to_clipboard(ClipboardItem::new_string(code));a.status("Rust code copied",true);})));
+        out=out.child(panel().child(heading("Dependency explorer")).children(def.sources.iter().enumerate().map(|(j,s)|muted(format!("{} → {} {:?}",j+1,s.path.display(),s.range)))).child(btn("copy-code","Copy equivalent Rust code",false,cx,move|a,_,c|{let def=&a.collections.items[i];if collections::has_typed(def,&a.databases){match collections::mixed_code(def,&a.databases){Ok(code)=>{c.write_to_clipboard(ClipboardItem::new_string(code));a.status("Typed Rust code copied",true);},Err(e)=>a.status(e,false)}return;}let mut code=String::from("use injekt2::{local::Blob, shard::Instance};\nfn main() -> Result<(), Box<dyn std::error::Error>> {\n");for(j,s)in def.sources.iter().enumerate(){code.push_str(&format!("    let mut db{j} = Instance::init({:?})?;\n    db{j}.read_data()?;\n",s.path.to_string_lossy()));}code.push_str(&format!("    let mut blob = Blob::new({:?}, {:?});\n",def.category,def.name));for(j,s)in def.sources.iter().enumerate(){let expr=match s.range{Some((a,b))=>format!("db{j}.get_file_content().get({a}..{b}).ok_or(\"range unavailable\")?"),None=>format!("db{j}.get_file_content()")};code.push_str(&format!("    blob.append_content({expr});\n"));}code.push_str("    println!(\"{} pairs\", blob.iter_pairs().count());\n    Ok(())\n}\n");c.write_to_clipboard(ClipboardItem::new_string(code));a.status("Rust code copied",true);})));
         out = out.child(heading("Collection preview")).child(
             row()
-                .child(div().w(px(250.)).child(Input::new(&self.lookup)))
+                .child(div().w(px(250.)).child(self.lookup.element(false)))
                 .child(btn(
                     "collection-values",
                     if self.show_collection_values {
@@ -1353,6 +1598,47 @@ impl Admin {
                     |a, _, _| a.show_collection_values = !a.show_collection_values,
                 )),
         );
+        if collections::has_typed(def, &self.databases) {
+            return match collections::resolve_mixed(def, &self.databases) {
+                Err(e) => out.child(div().text_color(rgb(0xff8585)).child(e)),
+                Ok(slices) => {
+                    let q = Self::text(&self.lookup, cx);
+                    out = out.child(muted(format!(
+                        "{} ordered borrowed slices | {} entries | mixed text and typed values",
+                        slices.len(),
+                        slices.iter().map(|s| s.len()).sum::<usize>()
+                    )));
+                    if !q.is_empty() {
+                        out = out.child(muted(
+                            slices
+                                .iter()
+                                .find(|s| s.first_key() == Some(q.as_str()))
+                                .map(|s| format!("First matching slice: {} entries", s.len()))
+                                .unwrap_or("No matching slice".into()),
+                        ));
+                    }
+                    for (j, s) in slices.iter().enumerate() {
+                        out = out.child(
+                            panel()
+                                .child(heading(format!(
+                                    "Slice {} | {} | {} entries",
+                                    j + 1,
+                                    s.first_key().unwrap_or("(empty)"),
+                                    s.len()
+                                )))
+                                .children((0..s.len().min(100)).map(|n| {
+                                    let (k, v) = s.preview(n, self.show_collection_values);
+                                    row().child(div().w(px(180.)).child(short(k, 40))).child(v)
+                                }))
+                                .when(s.len() > 100, |d| {
+                                    d.child(muted("Preview limited to 100 entries."))
+                                }),
+                        );
+                    }
+                    out
+                }
+            };
+        }
         match collections::resolve(def, &self.databases) {
             Err(e) => out.child(div().text_color(rgb(0xff8585)).child(e)),
             Ok(blob) => {
@@ -1397,6 +1683,9 @@ impl Admin {
         }
     }
     fn admin_ui(&self, i: usize, cx: &mut Context<Self>) -> Div {
+        if self.databases[i].typed_rows.is_some() {
+            return self.typed_active_ui(i, cx);
+        }
         let mut out = div()
             .flex()
             .flex_col()
@@ -1421,7 +1710,7 @@ impl Admin {
    2=>{let mut section=out.child(muted("Stage changes against an exact snapshot; conflicts are rejected."))
     .child(btn("draft-reset","Start / reset transaction from current view",false,cx,|a,_,_|{if let Some(i)=a.active{let d=&a.databases[i];a.base=Some((d.path.clone(),d.pairs().to_vec()));a.draft=d.pairs().to_vec();a.output="Draft created".into();}}))
     .child(muted("SET key<TAB>value | RENAME old<TAB>new | DELETE key | DELETE_PREFIX prefix | GET key | FIND substring"))
-    .child(div().h(px(150.)).child(Input::new(&self.script)))
+    .child(div().h(px(150.)).child(self.script.element(false)))
     .child(row().child(btn("stage","Stage commands",false,cx,|a,_,c|{if a.base.is_none(){a.output="Start a draft first".into();return;}let mut next=a.draft.clone();match tools::apply_commands(&mut next,&Self::text(&a.script,c)){Ok(s)=>{a.draft=next;a.output=format!("Staged only.\n{s}");},Err(e)=>a.output=e}}))
     .child(btn("discard","Discard draft",false,cx,|a,_,_|{a.base=None;a.draft.clear();}))
     .child(btn("commit","Commit staged transaction",true,cx,|a,_,_|a.commit()))
@@ -1430,7 +1719,7 @@ impl Admin {
     if let Some((p,b))=&self.base{section=section.child(muted(format!("{}: {} original / {} staged entries",p.display(),b.len(),self.draft.len())));let before:BTreeMap<_,_>=b.iter().map(|p|(&p.0,&p.1)).collect();let after:BTreeMap<_,_>=self.draft.iter().map(|p|(&p.0,&p.1)).collect();let changes:Vec<_>=after.iter().filter(|(k,v)|before.get(*k)!=Some(*v)).map(|(k,_)|format!("+ / ~ {k}")).chain(before.keys().filter(|k|!after.contains_key(*k)).map(|k|format!("- {k}"))).collect();section=section.child(muted(format!("{} changed keys",changes.len()))).children(changes.into_iter().take(100).map(muted));}section},
    3=>out.child(self.integrity_ui(i,cx)),
    5=>out.child(self.engine_ui(i,cx)),
-   _=>out.child(btn("time-open","Time cold open",false,cx,|a,_,c|{if let Some(i)=a.active{let p=a.databases[i].path.clone();let s=a.databases[i].settings.clone();a.job(c,"Cold open",false,move||{let x=db::open_with(&p,false,&s)?;Ok(format!("{} entries",x.get_file_content().len()))});}})).child(row().child(div().w(px(200.)).child(Input::new(&self.bench))).child(btn("benchmark","Run isolated benchmark",false,cx,|a,_,c|{let n=Self::text(&a.bench,c).parse::<usize>().unwrap_or(1000).clamp(100,10000);a.job(c,"Benchmark",false,move||benchmark(n));})))
+   _=>out.child(btn("time-open","Time cold open",false,cx,|a,_,c|{if let Some(i)=a.active{let p=a.databases[i].path.clone();let s=a.databases[i].settings.clone();a.job(c,"Cold open",false,move||{let x=db::open_with(&p,false,&s)?;Ok(format!("{} entries",x.get_file_content().len()))});}})).child(row().child(div().w(px(200.)).child(self.bench.element(false))).child(btn("benchmark","Run isolated benchmark",false,cx,|a,_,c|{let n=Self::text(&a.bench,c).parse::<usize>().unwrap_or(1000).clamp(100,10000);a.job(c,"Benchmark",false,move||benchmark(n));})))
   };
         if self.mode == 4 {
             out = out.children(
@@ -1451,6 +1740,13 @@ impl Admin {
         ))
     }
     fn commit(&mut self) {
+        if self
+            .active
+            .is_some_and(|i| self.databases[i].typed_rows.is_some())
+        {
+            self.status("Use typed editor for INJ3", false);
+            return;
+        }
         if !self.writable() {
             return;
         }
@@ -1491,6 +1787,13 @@ impl Admin {
         }
     }
     fn history(&mut self, redo: bool) {
+        if self
+            .active
+            .is_some_and(|i| self.databases[i].typed_rows.is_some())
+        {
+            self.status("Use typed editor for INJ3", false);
+            return;
+        }
         if !self.writable() {
             return;
         }
@@ -1654,8 +1957,8 @@ impl Render for Admin {
                     "New database...",
                     false,
                     cx,
-                    |a, _, _| {
-                        a.open(true);
+                    |a, _, c| {
+                        a.open(true, c);
                         a.menu = 0;
                     },
                 ))
@@ -1664,8 +1967,8 @@ impl Render for Admin {
                     "Open database...",
                     false,
                     cx,
-                    |a, _, _| {
-                        a.open(false);
+                    |a, _, c| {
+                        a.open(false, c);
                         a.menu = 0;
                     },
                 ))
@@ -1712,15 +2015,19 @@ impl Render for Admin {
                         a.menu = 0;
                     },
                 )),
-            3 => menu.child(muted("Injekt Admin 0.4.0 · GPUI · Injekt2 1.1.0")),
+            3 => menu.child(muted("Injekt Admin 0.5.0 · GPUI · Injekt2 1.1.0")),
             _ => menu,
         };
         let toolbar = row()
             .p_2()
             .border_b_1()
             .border_color(rgb(BORDER))
-            .child(btn("create", "+ Create", false, cx, |a, _, _| a.open(true)))
-            .child(btn("open", "Open…", false, cx, |a, _, _| a.open(false)))
+            .child(btn("create", "+ Create", false, cx, |a, _, c| {
+                a.open(true, c)
+            }))
+            .child(btn("open", "Open…", false, cx, |a, _, c| {
+                a.open(false, c)
+            }))
             .child(btn("refresh", "Refresh", false, cx, |a, _, _| a.refresh()))
             .child(btn("close", "Close", false, cx, |a, _, _| a.close()))
             .child(btn(
@@ -1734,13 +2041,17 @@ impl Render for Admin {
                 cx,
                 |a, _, _| a.monitor = !a.monitor,
             ));
-        let toolbar = toolbar.child(btn(
-            "open-read-only",
-            "Open read-only...",
-            false,
-            cx,
-            |a, _, _| a.open_mode(false, true),
-        ));
+        let toolbar = toolbar
+            .child(btn("new-typed", "+ Typed", false, cx, |a, _, c| {
+                a.open_dialog(true, false, "database.inj3", c)
+            }))
+            .child(btn(
+                "open-read-only",
+                "Open read-only...",
+                false,
+                cx,
+                |a, _, c| a.open_mode(false, true, c),
+            ));
         let mut sidebar = div()
             .id("sidebar")
             .w(px(self.sidebar_width))
@@ -1757,8 +2068,12 @@ impl Render for Admin {
             .child(muted("OBJECT EXPLORER"))
             .child(
                 row()
-                    .child(btn("side-new", "+ New", false, cx, |a, _, _| a.open(true)))
-                    .child(btn("side-open", "Open", false, cx, |a, _, _| a.open(false))),
+                    .child(btn("side-new", "+ New", false, cx, |a, _, c| {
+                        a.open(true, c)
+                    }))
+                    .child(btn("side-open", "Open", false, cx, |a, _, c| {
+                        a.open(false, c)
+                    })),
             )
             .child(muted("LOCAL DATABASES"));
         for (i, d) in self.databases.iter().enumerate() {
@@ -1843,17 +2158,17 @@ impl Render for Admin {
                 .child("Explore and manage your embedded Injekt databases.")
                 .child(btn(
                     "welcome-open",
-                    "Open an existing .dat file",
+                    "Open an existing .dat or .inj3 file",
                     false,
                     cx,
-                    |a, _, _| a.open(false),
+                    |a, _, c| a.open(false, c),
                 ))
                 .child(btn(
                     "welcome-create",
                     "Create a new database",
                     false,
                     cx,
-                    |a, _, _| a.open(true),
+                    |a, _, c| a.open(true, c),
                 ))
         };
         div()
@@ -1917,7 +2232,7 @@ impl Render for Admin {
     }
 }
 fn main() {
-    Application::new().run(|cx: &mut App| {
+    gpui_platform::application().run(|cx: &mut App| {
         gpui_component::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
         let bounds = Bounds::centered(None, size(px(1200.), px(780.)), cx);
@@ -1955,7 +2270,7 @@ fn main() {
                 cx.new(|cx| Root::new(view, w, cx))
             },
         )
-        .expect("Open Injekt Admin");
+        .detach();
         cx.activate(true);
     });
 }

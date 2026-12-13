@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.0 - 2026-12-13
+
+- Migrate to GPUI pre 0.3.16 and gpui-component 0.13.0; use the platform backend and separate multiline fields. Remove the old proc-macro-error2 dependency chain.
+- Integrate INJ3 into the explorer, grid, visualization, workspace and mixed borrowed collections. Keep actual binary values typed and preserve text-only Blob behavior.
+- Use GPUI native open/save prompts, add simulated interaction coverage and a native Windows UI Automation smoke script. Preserve the established layout.
+
 ## 0.4.0 — 2026-12-13
 
 - Upgrade to Injekt2 1.1.0. All cached editor transactions and undo/redo use the configured engine, retaining conflict checks, read-only enforcement, resource limits and lock timeouts.
