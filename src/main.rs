@@ -1780,7 +1780,11 @@ impl Render for Admin {
                         a.menu = 0;
                     },
                 )),
-            3 => menu.child(muted("Injekt Admin 0.4.0 · GPUI · Injekt2 1.1.0")),
+            3 => menu.child(muted(concat!(
+                "Injekt Admin ",
+                env!("CARGO_PKG_VERSION"),
+                " · GPUI · Injekt2 1.1.0"
+            ))),
             _ => menu,
         };
         let toolbar = row()

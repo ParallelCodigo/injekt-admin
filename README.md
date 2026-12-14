@@ -5,7 +5,7 @@ Native GPUI desktop administration for the Injekt2 1.1.0 embedded key-value engi
 ## Installation
 
 ```sh
-cargo install injekt-admin --version 0.4.0 --locked
+cargo install injekt-admin --version 0.4.1 --locked
 injekt-admin
 ```
 

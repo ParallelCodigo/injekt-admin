@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.1 - 2026-12-14
 
 - Windows file and confirmation dialogs now run asynchronously. Leaving Save open during a refresh no longer crashes Injekt Admin.
 - Creating a database at an existing path leaves the active database and any unfinished edit intact.
