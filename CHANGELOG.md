@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Windows file and confirmation dialogs now run asynchronously. Leaving Save open during a refresh no longer crashes Injekt Admin.
+- Creating a database at an existing path leaves the active database and any unfinished edit intact.
+- Added regression coverage for cancellation, invalid destinations, read-only reopening, workspace loading and chained restore prompts. The Windows test in scripts/native-dialog-smoke.ps1 exercises Create and Open on a release build.
+
 ## 0.4.0 — 2026-12-13
 
 - Upgrade to Injekt2 1.1.0. All cached editor transactions and undo/redo use the configured engine, retaining conflict checks, read-only enforcement, resource limits and lock timeouts.

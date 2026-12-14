@@ -1,18 +1,27 @@
 //! GPUI controls for the 1.0 administration functions, integrated into existing tabs.
-use crate::{Admin, btn, engine, heading, muted, panel, row};
+use crate::{Admin, FilePrompt, btn, engine, heading, muted, panel, row};
 use gpui::{prelude::*, *};
 use gpui_component::input::Input;
 
-pub fn confirm(title: &str, description: &str) -> bool {
-    rfd::MessageDialog::new()
-        .set_title(title)
-        .set_description(description)
-        .set_level(rfd::MessageLevel::Warning)
-        .set_buttons(rfd::MessageButtons::YesNo)
-        .show()
-        == rfd::MessageDialogResult::Yes
-}
 impl Admin {
+    fn update_session_settings(
+        &mut self,
+        i: usize,
+        settings: engine::Settings,
+        status: &str,
+        w: &mut Window,
+        c: &mut Context<Self>,
+    ) {
+        if let Err(e) = self.databases[i].apply_settings(settings) {
+            self.status(e, false);
+            return;
+        }
+        self.editor = None;
+        self.confirm_checkpoint = false;
+        self.settings_target = Some(self.databases[i].path.clone());
+        Self::set(&self.settings_json, self.databases[i].settings.json(), w, c);
+        self.status(status, true);
+    }
     pub(crate) fn writable(&mut self) -> bool {
         if self.busy {
             self.status("An operation is already running.", false);
@@ -40,11 +49,16 @@ impl Admin {
         .child(row()
             .child(btn("v1-readonly",if settings.read_only{"Enable writes"}else{"Set read-only"},settings.read_only,cx,|a,w,c|{
                 if a.busy{return;}
-                if let Some(i)=a.active{let next=!a.databases[i].settings.read_only;
-                    if !next&&!confirm("Enable database writes?","This enables modifications to the selected database."){return;}
-                    let mut settings=a.databases[i].settings.clone();settings.read_only=next;if let Err(e)=a.databases[i].apply_settings(settings){a.status(e,false);return;}a.editor=None;a.confirm_checkpoint=false;
-                    a.settings_target=Some(a.databases[i].path.clone());Self::set(&a.settings_json,a.databases[i].settings.json(),w,c);
-                    a.status(if next{"Database is read-only in this session."}else{"Database writes enabled."},true);
+                if let Some(i) = a.active {
+                    let mut settings = a.databases[i].settings.clone();
+                    settings.read_only = !settings.read_only;
+                    if settings.read_only {
+                        a.update_session_settings(i, settings, "Database is read-only in this session.", w, c);
+                    } else {
+                        a.ask(w, c, "Enable database writes?", "This enables modifications to the selected database.", move |a, yes, w, c| {
+                            if yes { a.update_session_settings(i, settings, "Database writes enabled.", w, c); }
+                        });
+                    }
                 }
             }))
             .child(btn("v1-settings-load","Load current settings",false,cx,|a,w,c|{if let Some(i)=a.active{a.settings_target=Some(a.databases[i].path.clone());Self::set(&a.settings_json,a.databases[i].settings.json(),w,c);}}))
@@ -56,10 +70,12 @@ impl Admin {
             if a.busy{return;}
             let Some(i)=a.active else{return;};
             if a.settings_target.as_ref()!=Some(&a.databases[i].path){a.status("Load settings for the selected database first.",false);return;}let next=match engine::Settings::parse(&Self::text(&a.settings_json,c)){Ok(s)=>s,Err(e)=>{a.status(e,false);return;}};
-            if a.databases[i].settings.read_only&&!next.read_only&&!confirm("Enable writes?","The new settings enable database modifications."){return;}
-            match a.databases[i].apply_settings(next){
-                Ok(())=>{a.editor=None;a.confirm_checkpoint=false;a.settings_target=Some(a.databases[i].path.clone());Self::set(&a.settings_json,a.databases[i].settings.json(),w,c);a.status("Settings validated and applied.",true);},
-                Err(e)=>a.status(e,false)
+            if a.databases[i].settings.read_only && !next.read_only {
+                a.ask(w, c, "Enable writes?", "The new settings enable database modifications.", move |a, yes, w, c| {
+                    if yes { a.update_session_settings(i, next, "Settings validated and applied.", w, c); }
+                });
+            } else {
+                a.update_session_settings(i, next, "Settings validated and applied.", w, c);
             }
         }))
         .child(heading("Streaming queries"))
@@ -73,22 +89,33 @@ impl Admin {
         .child(Input::new(&self.binary_key))
         .child(div().h(px(95.)).child(Input::new(&self.binary_hex)))
         .child(row()
-            .child(btn("v1-bin-put","Store hex bytes...",false,cx,|a,_,c|{
+            .child(btn("v1-bin-put","Store hex bytes...",false,cx,|a,w,c|{
                 if !a.writable(){return;}let i=a.active.unwrap();let p=a.databases[i].path.clone();let s=a.databases[i].settings.clone();
                 let k=Self::text(&a.binary_key,c);let h=Self::text(&a.binary_hex,c);
-                if !confirm("Store binary value?","This inserts the key or replaces its first matching value."){return;}
-                a.job(c,"Binary write",true,move||engine::binary_put(&p,&s,&k,&h));
+                a.ask(w, c, "Store binary value?", "This inserts the key or replaces its first matching value.", move |a, yes, _, c| {
+                    if yes { a.job(c, "Binary write", true, move || engine::binary_put(&p, &s, &k, &h)); }
+                });
             }))
             .child(btn("v1-bin-check","Inspect binary value",false,cx,|a,_,c|{if let Some(i)=a.active{let p=a.databases[i].path.clone();let s=a.databases[i].settings.clone();let k=Self::text(&a.binary_key,c);a.job(c,"Binary inspection",false,move||engine::binary_info(&p,&s,&k));}}))
-            .child(btn("v1-bin-export","Export decoded bytes...",false,cx,|a,_,c|{if let Some(i)=a.active{if let Some(dest)=rfd::FileDialog::new().set_file_name("value.bin").save_file(){let p=a.databases[i].path.clone();let s=a.databases[i].settings.clone();let k=Self::text(&a.binary_key,c);a.job(c,"Binary export",false,move||engine::binary_export(&p,&s,&k,&dest));}}}))
+            .child(btn("v1-bin-export", "Export decoded bytes...", false, cx, |a,w,c| {
+                let Some(i) = a.active else { return };
+                let p = a.databases[i].path.clone();
+                let s = a.databases[i].settings.clone();
+                let k = Self::text(&a.binary_key,c);
+                a.choose_file(w, c, FilePrompt::save("value.bin"), move |a, dest, _, c| {
+                    a.job(c, "Binary export", false, move || engine::binary_export(&p, &s, &k, &dest));
+                });
+            }))
         )
         .child(self.typed_ui(cx))
         .child(heading("Native atomic batches"))
         .child(muted(r#"JSON array: [{"op":"put","key":"name","value":"Alice"},{"op":"remove","key":"old"}]. Also insert and clear. Unlike the legacy staged editor, this applies to the latest committed data under one lock; no undo revision is created."#))
         .child(div().h(px(130.)).child(Input::new(&self.batch_json)))
-        .child(btn("v1-batch","Validate and commit batch...",true,cx,|a,_,c|{
+        .child(btn("v1-batch","Validate and commit batch...",true,cx,|a,w,c|{
             if !a.writable(){return;}let i=a.active.unwrap();let p=a.databases[i].path.clone();let s=a.databases[i].settings.clone();let script=Self::text(&a.batch_json,c);
-            if confirm("Commit native batch?","All edits will be applied atomically to the current database. This includes any clear or remove operations and cannot be undone here."){a.job(c,"Native batch",true,move||engine::batch(&p,&s,&script));}
+            a.ask(w, c, "Commit native batch?", "All edits will be applied atomically to the current database. This includes any clear or remove operations and cannot be undone here.", move |a, yes, _, c| {
+                if yes { a.job(c, "Native batch", true, move || engine::batch(&p, &s, &script)); }
+            });
         }))
     }
     pub(crate) fn integrity_ui(&self, i: usize, cx: &mut Context<Self>) -> Div {
@@ -100,8 +127,24 @@ impl Admin {
         panel().child(heading("Native integrity and storage statistics")).child(muted(format!("{access}. Full validation reports exact snapshot, journal and recoverable-tail bytes.")))
         .child(row()
             .child(btn("v1-inspect","Inspect committed file",false,cx,|a,_,c|{if let Some(i)=a.active{let p=a.databases[i].path.clone();let s=a.databases[i].settings.clone();a.job(c,"Integrity inspection",false,move||engine::inspect(&p,&s));}}))
-            .child(btn("v1-recover","Recover incomplete tail...",false,cx,|a,_,c|{if !a.writable(){return;}let i=a.active.unwrap();let p=a.databases[i].path.clone();let s=a.databases[i].settings.clone();if confirm("Recover incomplete tail?","Only a fully validated incomplete trailing record will be truncated. Complete corruption is not repaired. Keep a backup."){a.job(c,"Tail recovery",true,move||engine::recover(&p,&s));}}))
-            .child(btn("v1-compact","Checkpoint and measure...",false,cx,|a,_,c|{if !a.writable(){return;}let i=a.active.unwrap();let p=a.databases[i].path.clone();let s=a.databases[i].settings.clone();if confirm("Checkpoint?","Compact the latest committed data into a native snapshot."){a.job(c,"Checkpoint",true,move||engine::checkpoint(&p,&s));}}))
+            .child(btn("v1-recover","Recover incomplete tail...",false,cx,|a,w,c|{
+                if !a.writable() { return; }
+                let d = &a.databases[a.active.unwrap()];
+                let p = d.path.clone();
+                let s = d.settings.clone();
+                a.ask(w, c, "Recover incomplete tail?", "Only a fully validated incomplete trailing record will be truncated. Complete corruption is not repaired. Keep a backup.", move |a, yes, _, c| {
+                    if yes { a.job(c, "Tail recovery", true, move || engine::recover(&p, &s)); }
+                });
+            }))
+            .child(btn("v1-compact","Checkpoint and measure...",false,cx,|a,w,c|{
+                if !a.writable() { return; }
+                let d = &a.databases[a.active.unwrap()];
+                let p = d.path.clone();
+                let s = d.settings.clone();
+                a.ask(w, c, "Checkpoint?", "Compact the latest committed data into a native snapshot.", move |a, yes, _, c| {
+                    if yes { a.job(c, "Checkpoint", true, move || engine::checkpoint(&p, &s)); }
+                });
+            }))
         )
     }
 }

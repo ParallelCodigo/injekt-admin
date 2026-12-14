@@ -1,12 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod collections;
 mod db;
+mod dialogs;
 mod engine;
 mod tools;
 mod typed_ui;
 mod v1_ui;
 use collections::{Collections, Definition, Source};
 use db::Pair;
+use dialogs::FilePrompt;
 use gpui::{prelude::*, *};
 use gpui_component::{
     Root, Theme, ThemeMode,
@@ -187,10 +189,19 @@ fn btn(
         .hover(|d| d.bg(rgb(0x33465a)))
         .child(label)
         .on_click(cx.listener(move |a, _, w, c| {
-            f(a, w, c);
-            c.notify();
+            if !a.dialog_open {
+                f(a, w, c);
+                c.notify();
+            }
         }))
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DatabaseMode {
+    Create,
+    Open,
+    ReadOnly,
+}
+
 #[derive(Clone)]
 enum Edit {
     Insert,
@@ -264,6 +275,8 @@ struct Admin {
     monitor: bool,
     stamps: HashMap<PathBuf, (u64, SystemTime)>,
     busy: bool,
+    dialog_open: bool,
+    file_picker: fn(FilePrompt, &Window, &App) -> Task<Option<PathBuf>>,
     confirm_checkpoint: bool,
 }
 impl Admin {
@@ -324,6 +337,8 @@ impl Admin {
             monitor: false,
             stamps: Default::default(),
             busy: false,
+            dialog_open: false,
+            file_picker: FilePrompt::show,
             confirm_checkpoint: false,
         }
     }
@@ -354,51 +369,68 @@ impl Admin {
         self.confirm_checkpoint = false;
         self.menu = 0;
     }
-    fn open(&mut self, create: bool) {
-        self.open_mode(create, false);
-    }
-    fn open_mode(&mut self, create: bool, read_only: bool) {
+    fn choose_database(&mut self, mode: DatabaseMode, window: &Window, cx: &mut Context<Self>) {
         if self.busy {
             self.status("Wait for the current operation to finish.", false);
             return;
         }
-        let dialog = rfd::FileDialog::new().add_filter("Injekt database", &["dat"]);
-        let p = if create {
-            dialog.set_file_name("database.dat").save_file()
+        let prompt = if mode == DatabaseMode::Create {
+            FilePrompt::save("database.dat")
         } else {
-            dialog.pick_file()
+            FilePrompt::open()
         };
-        if let Some(path) = p {
-            if let Some(i) = self.databases.iter().position(|d| d.path == path) {
-                if read_only && !self.busy {
-                    let mut settings = self.databases[i].settings.clone();
-                    settings.read_only = true;
-                    if let Err(e) = self.databases[i].apply_settings(settings) {
-                        self.status(e, false);
-                        return;
-                    }
+        self.choose_file(
+            window,
+            cx,
+            prompt.filter("Injekt database", &["dat"]),
+            move |a, path, _, _| {
+                a.open_path(path, mode);
+            },
+        );
+    }
+    fn open_path(&mut self, path: PathBuf, mode: DatabaseMode) {
+        let create = mode == DatabaseMode::Create;
+        let read_only = mode == DatabaseMode::ReadOnly;
+        let existing = self.databases.iter().position(|d| d.path == path);
+        // A failed Create must not select another tab or discard an in-progress edit.
+        // The engine still enforces exclusive creation if the path appears later.
+        if create && (existing.is_some() || path.exists()) {
+            self.status(
+                "That database already exists. Choose a new name or use Open.",
+                false,
+            );
+            return;
+        }
+        if let Some(i) = existing {
+            if read_only && !self.busy {
+                let mut settings = self.databases[i].settings.clone();
+                settings.read_only = true;
+                if let Err(e) = self.databases[i].apply_settings(settings) {
+                    self.status(e, false);
+                    return;
                 }
-                self.select(i);
-                return;
             }
-            let settings = engine::Settings {
-                read_only,
-                ..Default::default()
-            };
-            match Database::load(path, create, settings) {
-                Ok(mut d) => {
-                    d.event(
-                        if create { "Create" } else { "Open" },
-                        "Database loaded",
-                        true,
-                    );
-                    self.databases.push(d);
-                    self.select(self.databases.len() - 1);
-                    self.tab = 0;
-                    self.status("Database loaded.", true);
-                }
-                Err(e) => self.status(e, false),
+            self.select(i);
+            self.status("Database selected.", true);
+            return;
+        }
+        let settings = engine::Settings {
+            read_only,
+            ..Default::default()
+        };
+        match Database::load(path, create, settings) {
+            Ok(mut d) => {
+                d.event(
+                    if create { "Create" } else { "Open" },
+                    "Database loaded",
+                    true,
+                );
+                self.databases.push(d);
+                self.select(self.databases.len() - 1);
+                self.tab = 0;
+                self.status("Database loaded.", true);
             }
+            Err(e) => self.status(e, false),
         }
     }
     fn close(&mut self) {
@@ -456,37 +488,25 @@ impl Admin {
             }
         }
     }
-    fn save_workspace(&mut self) {
-        if let Some(p) = rfd::FileDialog::new()
-            .add_filter("Workspace", &["json"])
-            .set_file_name("injekt-workspace.json")
-            .save_file()
-        {
-            let v = serde_json::json!({"version":1,"databases":self.databases.iter().map(|d|&d.path).collect::<Vec<_>>(),"collections":self.collections.save(),"graph_limit":self.graph_limit,"monitor":self.monitor,"tab":TABS[self.tab],"engine_settings":self.databases.iter().map(|d|(&d.path,&d.settings)).collect::<Vec<_>>()});
-            let r = (|| -> Result<String, String> {
-                use std::io::Write;
-                let b = serde_json::to_vec_pretty(&v).map_err(|e| e.to_string())?;
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(p)
-                    .and_then(|mut f| f.write_all(&b))
-                    .map_err(|e| e.to_string())?;
-                Ok("Workspace saved".into())
-            })();
-            self.report("Workspace", r)
-        }
+    fn save_workspace(&mut self, p: PathBuf) {
+        let v = serde_json::json!({"version":1,"databases":self.databases.iter().map(|d|&d.path).collect::<Vec<_>>(),"collections":self.collections.save(),"graph_limit":self.graph_limit,"monitor":self.monitor,"tab":TABS[self.tab],"engine_settings":self.databases.iter().map(|d|(&d.path,&d.settings)).collect::<Vec<_>>()});
+        let r = (|| -> Result<String, String> {
+            use std::io::Write;
+            let b = serde_json::to_vec_pretty(&v).map_err(|e| e.to_string())?;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(p)
+                .and_then(|mut f| f.write_all(&b))
+                .map_err(|e| e.to_string())?;
+            Ok("Workspace saved".into())
+        })();
+        self.report("Workspace", r)
     }
-    fn load_workspace(&mut self) {
+    fn load_workspace(&mut self, p: PathBuf) {
         if self.busy {
             return;
         }
-        let Some(p) = rfd::FileDialog::new()
-            .add_filter("Workspace", &["json"])
-            .pick_file()
-        else {
-            return;
-        };
         let r = (|| -> Result<String, String> {
             let v: serde_json::Value =
                 serde_json::from_reader(std::fs::File::open(p).map_err(|e| e.to_string())?)
@@ -1023,22 +1043,19 @@ impl Admin {
                 "Export legacy snapshot...",
                 false,
                 cx,
-                |a, _, c| {
+                |a, w, c| {
                     if let Some(i) = a.active {
-                        if let Some(dest) = rfd::FileDialog::new()
-                            .add_filter("Legacy DAT", &["dat"])
-                            .set_file_name("export.dat")
-                            .save_file()
-                        {
-                            let p = a.databases[i].path.clone();
-                            let s = a.databases[i].settings.clone();
+                        let p = a.databases[i].path.clone();
+                        let s = a.databases[i].settings.clone();
+                        let prompt = FilePrompt::save("export.dat").filter("Legacy DAT", &["dat"]);
+                        a.choose_file(w, c, prompt, move |a, dest, _, c| {
                             a.job(c, "Legacy export", false, move || {
                                 s.open(&p, true)?
                                     .export_legacy(dest)
                                     .map_err(|e| e.to_string())?;
                                 Ok("Exported".into())
                             })
-                        }
+                        });
                     }
                 },
             ));
@@ -1414,9 +1431,54 @@ impl Admin {
         }
         out=match self.mode{
    0=>out.child(muted("Create a logical native snapshot or exchange data. Existing destinations are never overwritten."))
-    .child(btn("backup","Backup / export…",false,cx,|a,_,c|{if let(Some(i),Some(dest))=(a.active,rfd::FileDialog::new().add_filter("Injekt / JSON / CSV / TXT",&["dat","json","csv","txt"]).set_file_name("backup.dat").save_file()){let p=a.databases[i].path.clone();let s=a.databases[i].settings.clone();a.job(c,"Export",false,move||{if dest.extension().is_some_and(|e|e.eq_ignore_ascii_case("dat")){return engine::backup(&p,&dest,&s);}let rows=engine::read_pairs(&p,&s)?;tools::write_file(&dest,&rows)?;Ok(format!("{} entries exported",rows.len()))});}}))
-    .child(btn("restore","Restore into NEW database…",false,cx,|a,_,c|{if let Some(src)=rfd::FileDialog::new().add_filter("Backup",&["dat","json","csv","txt"]).pick_file(){if let Some(dest)=rfd::FileDialog::new().add_filter("Injekt database",&["dat"]).set_file_name("restored.dat").save_file(){let s=a.active.map(|i|a.databases[i].settings.clone()).unwrap_or_default();a.job(c,"Restore",false,move||{if src.extension().is_some_and(|e|e.eq_ignore_ascii_case("dat")){return engine::restore(&src,&dest,&s);}let rows=tools::read_file_with(&src,&s)?;tools::snapshot_with(&dest,&rows,&s)?;Ok(format!("{} entries restored; open the new file",rows.len()))});}}}))
-    .child(btn("import","Import into transaction draft…",false,cx,|a,_,_|{if let(Some(i),Some(p))=(a.active,rfd::FileDialog::new().add_filter("Import",&["dat","json","csv","txt"]).pick_file()){match tools::read_file_with(&p,&a.databases[i].settings){Ok(r)=>{a.base=Some((a.databases[i].path.clone(),a.databases[i].pairs().to_vec()));a.draft=r;a.mode=2;a.output="Replacement draft imported; inspect before committing.".into();},Err(e)=>a.output=e}}})).child(muted("TXT uses JSON Lines pairs; CSV uses key,value headers.")),
+    .child(btn("backup", "Backup / export…", false, cx, |a, w, c| {
+        let Some(i) = a.active else { return };
+        let p = a.databases[i].path.clone();
+        let s = a.databases[i].settings.clone();
+        let prompt = FilePrompt::save("backup.dat").filter("Injekt / JSON / CSV / TXT", &["dat", "json", "csv", "txt"]);
+        a.choose_file(w, c, prompt, move |a, dest, _, c| {
+            a.job(c, "Export", false, move || {
+                if dest.extension().is_some_and(|e| e.eq_ignore_ascii_case("dat")) {
+                    return engine::backup(&p, &dest, &s);
+                }
+                let rows = engine::read_pairs(&p, &s)?;
+                tools::write_file(&dest, &rows)?;
+                Ok(format!("{} entries exported", rows.len()))
+            });
+        });
+    }))
+    .child(btn("restore", "Restore into NEW database…", false, cx, |a, w, c| {
+        let s = a.active.map(|i| a.databases[i].settings.clone()).unwrap_or_default();
+        let source = FilePrompt::open().filter("Backup", &["dat", "json", "csv", "txt"]);
+        a.choose_file(w, c, source, move |a, src, w, c| {
+            let destination = FilePrompt::save("restored.dat").filter("Injekt database", &["dat"]);
+            a.choose_file(w, c, destination, move |a, dest, _, c| {
+                a.job(c, "Restore", false, move || {
+                    if src.extension().is_some_and(|e| e.eq_ignore_ascii_case("dat")) {
+                        return engine::restore(&src, &dest, &s);
+                    }
+                    let rows = tools::read_file_with(&src, &s)?;
+                    tools::snapshot_with(&dest, &rows, &s)?;
+                    Ok(format!("{} entries restored; open the new file", rows.len()))
+                });
+            });
+        });
+    }))
+    .child(btn("import", "Import into transaction draft…", false, cx, |a, w, c| {
+        let Some(i) = a.active else { return };
+        let prompt = FilePrompt::open().filter("Import", &["dat", "json", "csv", "txt"]);
+        a.choose_file(w, c, prompt, move |a, p, _, _| {
+            match tools::read_file_with(&p, &a.databases[i].settings) {
+                Ok(rows) => {
+                    a.base = Some((a.databases[i].path.clone(), a.databases[i].pairs().to_vec()));
+                    a.draft = rows;
+                    a.mode = 2;
+                    a.output = "Replacement draft imported; inspect before committing.".into();
+                }
+                Err(e) => a.output = e,
+            }
+        });
+    })).child(muted("TXT uses JSON Lines pairs; CSV uses key,value headers.")),
    1=>{let mut choices=row();for(j,x)in self.databases.iter().enumerate(){choices=choices.child(btn(("compare",j),x.name(),self.other==j,cx,move|a,_,_|a.other=j));}out.child(choices).child(btn("compare-now","Compare committed snapshots",false,cx,|a,_,c|{let(Some(i),Some(other))=(a.active,a.databases.get(a.other))else{return};let p=a.databases[i].path.clone();let q=other.path.clone();let s=a.databases[i].settings.clone();let os=other.settings.clone();a.job(c,"Compare",false,move||compare_with(&p,&q,&s,&os));}))},
    2=>{let mut section=out.child(muted("Stage changes against an exact snapshot; conflicts are rejected."))
     .child(btn("draft-reset","Start / reset transaction from current view",false,cx,|a,_,_|{if let Some(i)=a.active{let d=&a.databases[i];a.base=Some((d.path.clone(),d.pairs().to_vec()));a.draft=d.pairs().to_vec();a.output="Draft created".into();}}))
@@ -1654,8 +1716,8 @@ impl Render for Admin {
                     "New database...",
                     false,
                     cx,
-                    |a, _, _| {
-                        a.open(true);
+                    |a, w, c| {
+                        a.choose_database(DatabaseMode::Create, w, c);
                         a.menu = 0;
                     },
                 ))
@@ -1664,8 +1726,8 @@ impl Render for Admin {
                     "Open database...",
                     false,
                     cx,
-                    |a, _, _| {
-                        a.open(false);
+                    |a, w, c| {
+                        a.choose_database(DatabaseMode::Open, w, c);
                         a.menu = 0;
                     },
                 ))
@@ -1678,8 +1740,10 @@ impl Render for Admin {
                     "Save workspace as…",
                     false,
                     cx,
-                    |a, _, _| {
-                        a.save_workspace();
+                    |a, w, c| {
+                        let prompt = FilePrompt::save("injekt-workspace.json")
+                            .filter("Workspace", &["json"]);
+                        a.choose_file(w, c, prompt, |a, path, _, _| a.save_workspace(path));
                         a.menu = 0;
                     },
                 ))
@@ -1688,8 +1752,12 @@ impl Render for Admin {
                     "Open workspace…",
                     false,
                     cx,
-                    |a, _, _| {
-                        a.load_workspace();
+                    |a, w, c| {
+                        if a.busy {
+                            return;
+                        }
+                        let prompt = FilePrompt::open().filter("Workspace", &["json"]);
+                        a.choose_file(w, c, prompt, |a, path, _, _| a.load_workspace(path));
                         a.menu = 0;
                     },
                 )),
@@ -1719,8 +1787,12 @@ impl Render for Admin {
             .p_2()
             .border_b_1()
             .border_color(rgb(BORDER))
-            .child(btn("create", "+ Create", false, cx, |a, _, _| a.open(true)))
-            .child(btn("open", "Open…", false, cx, |a, _, _| a.open(false)))
+            .child(btn("create", "+ Create", false, cx, |a, w, c| {
+                a.choose_database(DatabaseMode::Create, w, c)
+            }))
+            .child(btn("open", "Open…", false, cx, |a, w, c| {
+                a.choose_database(DatabaseMode::Open, w, c)
+            }))
             .child(btn("refresh", "Refresh", false, cx, |a, _, _| a.refresh()))
             .child(btn("close", "Close", false, cx, |a, _, _| a.close()))
             .child(btn(
@@ -1739,7 +1811,7 @@ impl Render for Admin {
             "Open read-only...",
             false,
             cx,
-            |a, _, _| a.open_mode(false, true),
+            |a, w, c| a.choose_database(DatabaseMode::ReadOnly, w, c),
         ));
         let mut sidebar = div()
             .id("sidebar")
@@ -1757,8 +1829,12 @@ impl Render for Admin {
             .child(muted("OBJECT EXPLORER"))
             .child(
                 row()
-                    .child(btn("side-new", "+ New", false, cx, |a, _, _| a.open(true)))
-                    .child(btn("side-open", "Open", false, cx, |a, _, _| a.open(false))),
+                    .child(btn("side-new", "+ New", false, cx, |a, w, c| {
+                        a.choose_database(DatabaseMode::Create, w, c)
+                    }))
+                    .child(btn("side-open", "Open", false, cx, |a, w, c| {
+                        a.choose_database(DatabaseMode::Open, w, c)
+                    })),
             )
             .child(muted("LOCAL DATABASES"));
         for (i, d) in self.databases.iter().enumerate() {
@@ -1846,14 +1922,14 @@ impl Render for Admin {
                     "Open an existing .dat file",
                     false,
                     cx,
-                    |a, _, _| a.open(false),
+                    |a, w, c| a.choose_database(DatabaseMode::Open, w, c),
                 ))
                 .child(btn(
                     "welcome-create",
                     "Create a new database",
                     false,
                     cx,
-                    |a, _, _| a.open(true),
+                    |a, w, c| a.choose_database(DatabaseMode::Create, w, c),
                 ))
         };
         div()

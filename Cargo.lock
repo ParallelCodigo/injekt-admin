@@ -2992,6 +2992,7 @@ dependencies = [
  "gpui",
  "gpui-component",
  "injekt2",
+ "raw-window-handle",
  "regex",
  "rfd",
  "serde",
